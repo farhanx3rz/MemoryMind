@@ -24,7 +24,7 @@ function readableDetail(payload, status) {
 async function postJson(path, body, timeoutMs = 45000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  const headers = {};
+  const headers = { "Content-Type": "application/json" };
   if (API_AUTH_TOKEN) headers["X-API-Key"] = API_AUTH_TOKEN;
 
   try {
@@ -112,7 +112,7 @@ function renderFiles() {
 
     const badge = document.createElement("div");
     badge.className = "badge";
-    badge.textContent = f.pages ? `${f.pageExtracted}/${f.totalPages} extracted pages` : "Ready";
+    badge.textContent = f.pages !== undefined ? `${f.pages}/${f.totalPages} extracted pages` : "Ready";
     meta.appendChild(name);
     meta.appendChild(badge);
 
@@ -237,7 +237,7 @@ summarizeButton.addEventListener("click", async () => {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
 
-    setStatus("Done. Output PDF opened in a new tab.");
+    setStatus("Done. Output PDF downloaded.");
   } catch (e) {
     setError(e?.message || String(e));
     setStatus("");

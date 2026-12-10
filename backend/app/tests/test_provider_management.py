@@ -1,6 +1,7 @@
 """Automated tests for provider lifecycle, activation, persistence, masking, and switching."""
 
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from starlette.testclient import TestClient
@@ -23,6 +24,9 @@ class ProviderManagementTests(unittest.TestCase):
         self._orig_anthropic = config.ANTHROPIC_API_KEY
         self._orig_ollama = config.OLLAMA_BASE_URL
         self._orig_auth_token = config.API_AUTH_TOKEN
+        self._orig_backend_dir = config.BACKEND_DIR
+        self._temp_dir = tempfile.TemporaryDirectory()
+        config.BACKEND_DIR = Path(self._temp_dir.name)
         config.API_AUTH_TOKEN = ""
 
     def tearDown(self):
@@ -34,6 +38,8 @@ class ProviderManagementTests(unittest.TestCase):
         config.ANTHROPIC_API_KEY = self._orig_anthropic
         config.OLLAMA_BASE_URL = self._orig_ollama
         config.API_AUTH_TOKEN = self._orig_auth_token
+        config.BACKEND_DIR = self._orig_backend_dir
+        self._temp_dir.cleanup()
         llm.reset_clients()
 
     def test_key_masking(self):
@@ -115,13 +121,18 @@ class ProviderManagementTests(unittest.TestCase):
         self.assertEqual(data["connection_status"], "ACTIVE")
 
     def test_provider_remove_credentials(self):
-        """Removing credentials resets configuration and reverts active state."""
+        """Removing credentials resets configuration and reverts active state when no other key exists."""
+        config.OPENAI_API_KEY = ""
+        config.GEMINI_API_KEY = ""
+        config.ANTHROPIC_API_KEY = ""
         config.save_provider_config("grok", api_key="xai-temp-key-12345", set_active=True)
         self.assertTrue(config.is_active())
 
         res = self.client.post("/provider/remove", json={"provider": "grok"})
         self.assertEqual(res.status_code, 200)
         self.assertEqual(config.XAI_API_KEY, "")
+        self.assertFalse(res.json()["is_activated"])
+        self.assertFalse(config.is_active())
 
     def test_first_run_unconfigured_behavior(self):
         """When no provider is configured, status correctly reports unconfigured state."""

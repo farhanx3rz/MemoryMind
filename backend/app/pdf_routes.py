@@ -12,7 +12,7 @@ import time
 import uuid
 from typing import Any
 
-from fastapi import Depends, File, HTTPException, UploadFile
+from fastapi import Body, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
@@ -32,6 +32,19 @@ logger = logging.getLogger("memorymind.pdf_routes")
 
 # In-memory session storage (cleared on server restart)
 _pdf_sessions: dict[str, dict[str, Any]] = {}
+MAX_PDF_SESSIONS = 50
+
+
+def _is_valid_session_id(session_id: str) -> bool:
+    try:
+        return str(uuid.UUID(session_id)) == session_id.lower()
+    except (ValueError, AttributeError, TypeError):
+        return False
+
+
+class SynthesisRequest(BaseModel):
+    """Optional request body for PDF synthesis."""
+    question: str | None = None
 
 
 class PDFExtractionResponse(BaseModel):
@@ -60,10 +73,12 @@ class PDFDownloadResponse(BaseModel):
 
 async def extract_pdfs(
     files: list[UploadFile] = File(..., description="PDF files to extract"),
-    _auth = Depends(verify_local_auth),
 ) -> PDFExtractionResponse:
     """Extract text from multiple uploaded PDF files."""
     cleanup_expired_sessions()
+    while len(_pdf_sessions) >= MAX_PDF_SESSIONS:
+        oldest_sid = min(_pdf_sessions.keys(), key=lambda s: _pdf_sessions[s].get("created_at", 0))
+        del _pdf_sessions[oldest_sid]
     t_start = time.perf_counter()
     session_id = str(uuid.uuid4())
 
@@ -100,12 +115,18 @@ async def extract_pdfs(
 
 async def synthesize_pdfs(
     session_id: str,
-    _auth = Depends(verify_local_auth),
+    body: SynthesisRequest | None = Body(default=None),
 ) -> dict[str, Any]:
     """Synthesize findings from previously extracted PDFs."""
+    if not config.is_active():
+        raise HTTPException(
+            status_code=403,
+            detail=f"Provider '{config.LLM_PROVIDER}' is not activated. Please configure your API key to activate it.",
+        )
+
     t_start = time.perf_counter()
 
-    if session_id not in _pdf_sessions:
+    if not _is_valid_session_id(session_id) or session_id not in _pdf_sessions:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
     session = _pdf_sessions[session_id]
@@ -123,8 +144,9 @@ async def synthesize_pdfs(
         session["progress_message"] = msg
         logger.info("Synthesis progress [session=%s]: %s", session_id, msg)
 
+    question = (body.question or "").strip() if body else ""
     synthesis_text, citations = await asyncio.to_thread(
-        synthesize_documents, extracted_pdfs, progress_callback
+        synthesize_documents, extracted_pdfs, progress_callback, question
     )
 
     session["synthesis"] = synthesis_text
@@ -148,12 +170,11 @@ async def synthesize_pdfs(
 
 async def generate_pdf(
     session_id: str,
-    _auth = Depends(verify_local_auth),
 ) -> dict[str, Any]:
     """Generate PDF report from synthesis results."""
     t_start = time.perf_counter()
 
-    if session_id not in _pdf_sessions:
+    if not _is_valid_session_id(session_id) or session_id not in _pdf_sessions:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
     session = _pdf_sessions[session_id]
@@ -202,10 +223,9 @@ async def generate_pdf(
 
 async def download_pdf(
     session_id: str,
-    _auth = Depends(verify_local_auth),
 ) -> Response:
     """Download the generated PDF report."""
-    if session_id not in _pdf_sessions:
+    if not _is_valid_session_id(session_id) or session_id not in _pdf_sessions:
         raise HTTPException(status_code=404, detail="Session not found or expired")
 
     session = _pdf_sessions[session_id]

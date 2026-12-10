@@ -82,7 +82,9 @@ def test_synthesis_exhausted_retries():
     mock_client = Mock()
     mock_client.chat.completions.create.side_effect = APITimeoutError(request=Mock())
     
-    with patch('app.llm._get_grok_synthesis_client', return_value=mock_client):
+    with patch('app.llm._get_grok_synthesis_client', return_value=mock_client), \
+         patch.object(config, 'OPENAI_API_KEY', ''), \
+         patch.object(config, 'GEMINI_API_KEY', ''):
         with pytest.raises(RuntimeError, match="timed out after .* attempts"):
             manager._synthesize_with_grok(system_prompt, user_prompt, max_tokens)
     

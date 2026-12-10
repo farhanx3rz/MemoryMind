@@ -14,11 +14,40 @@ from enum import Enum
 from typing import Any, Optional
 
 from . import config
-from .source_collector import SourceCollection, ExtractedSource
+from .source_collector import SourceCollection, ExtractedSource, SourceType
 from .synthesis import synthesize_documents, extract_citations
 from .pdf_generator import generate_pdf_report
 
 logger = logging.getLogger("memorymind.summarization_jobs")
+
+_UUID_RE = None
+
+
+def is_valid_job_id(job_id: str) -> bool:
+    """Return True if job_id is a valid canonical UUID string."""
+    if not isinstance(job_id, str):
+        return False
+    try:
+        parsed = uuid.UUID(job_id)
+    except (ValueError, AttributeError, TypeError):
+        return False
+    return str(parsed) == job_id.lower()
+
+
+def _safe_job_path(storage_dir: Path, job_id: str, suffix: str) -> Optional[Path]:
+    """Resolve a job storage path safely inside storage_dir, returning None on invalid IDs."""
+    if not is_valid_job_id(job_id):
+        return None
+    base = storage_dir.resolve()
+    candidate = (base / f"{job_id}{suffix}").resolve()
+    if not candidate.is_relative_to(base):
+        return None
+    return candidate
+
+
+def _is_pdf_source(src: ExtractedSource) -> bool:
+    """Return True when an ExtractedSource represents any PDF source."""
+    return src.metadata.source_type in (SourceType.PDF, SourceType.UPLOADED_PDF)
 
 
 class JobStatus(Enum):
@@ -79,6 +108,8 @@ class SummarizationJob:
     citations: list[dict] = field(default_factory=list)
     pdf_bytes: bytes = b""
     error: str = ""
+    persisted_filename: str = ""
+    persisted_sources_summary: Optional[dict[str, Any]] = None
     
     def is_expired(self, max_age: float = 3600.0) -> bool:
         """Check if job has expired."""
@@ -108,6 +139,8 @@ class SummarizationJob:
         return "Document"
 
     def get_report_filename(self) -> str:
+        if not self.sources.sources and self.persisted_filename:
+            return self.persisted_filename
         import re
         base = self.get_base_source_name()
         style = self.get_style_display_name()
@@ -153,6 +186,15 @@ class JobManager:
         self.jobs: dict[str, SummarizationJob] = {}
         self.cleanup_interval = 600  # 10 minutes
         self.max_job_age = 3600  # 1 hour
+        self.max_jobs = 100
+        self._background_tasks: set[asyncio.Task] = set()
+
+    def start_job(self, job_id: str) -> asyncio.Task:
+        """Launch process_job as a tracked background task."""
+        task = asyncio.create_task(self.process_job(job_id))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+        return task
 
     def _get_storage_dir(self) -> Path:
         p = config.BACKEND_DIR / "data" / "jobs"
@@ -162,28 +204,32 @@ class JobManager:
     def _persist_job(self, job: SummarizationJob) -> None:
         try:
             storage_dir = self._get_storage_dir()
+            json_path = _safe_job_path(storage_dir, job.job_id, ".json")
+            temp_path = _safe_job_path(storage_dir, job.job_id, ".tmp")
+            if json_path is None or temp_path is None:
+                logger.warning("Refusing to persist invalid job_id: %r", job.job_id)
+                return
             data = job.to_dict()
-            json_path = storage_dir / f"{job.job_id}.json"
-            temp_path = storage_dir / f"{job.job_id}.tmp"
             with open(temp_path, "w", encoding="utf-8") as f:
                 json.dump(data, f)
             temp_path.replace(json_path)
 
             if job.pdf_bytes:
-                pdf_path = storage_dir / f"{job.job_id}.pdf"
-                if not pdf_path.exists() or pdf_path.stat().st_size != len(job.pdf_bytes):
-                    pdf_temp = storage_dir / f"{job.job_id}.pdf.tmp"
-                    with open(pdf_temp, "wb") as f:
-                        f.write(job.pdf_bytes)
-                    pdf_temp.replace(pdf_path)
+                pdf_path = _safe_job_path(storage_dir, job.job_id, ".pdf")
+                pdf_temp = _safe_job_path(storage_dir, job.job_id, ".pdf.tmp")
+                if pdf_path is not None and pdf_temp is not None:
+                    if not pdf_path.exists() or pdf_path.stat().st_size != len(job.pdf_bytes):
+                        with open(pdf_temp, "wb") as f:
+                            f.write(job.pdf_bytes)
+                        pdf_temp.replace(pdf_path)
         except Exception as exc:
             logger.warning("Failed to persist job state [%s]: %s", job.job_id, exc)
 
     def _load_persisted_job(self, job_id: str) -> Optional[SummarizationJob]:
         try:
             storage_dir = self._get_storage_dir()
-            json_path = storage_dir / f"{job_id}.json"
-            if not json_path.exists():
+            json_path = _safe_job_path(storage_dir, job_id, ".json")
+            if json_path is None or not json_path.exists():
                 return None
             with open(json_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -214,19 +260,26 @@ class JobManager:
                 max_length=config_dict.get("max_length", 2000),
             )
 
+            sources_summary = None
+            raw_sources = data.get("sources")
+            if isinstance(raw_sources, dict) and isinstance(raw_sources.get("summary"), dict):
+                sources_summary = raw_sources["summary"]
+
             job = SummarizationJob(
                 job_id=job_id,
                 created_at=time.time() - data.get("elapsed_seconds", 0),
                 sources=SourceCollection(),
                 config=job_cfg,
                 error=error,
+                persisted_filename=data.get("filename", "") or "",
+                persisted_sources_summary=sources_summary,
             )
             job.progress.stage = stage
             job.progress.message = message
             job.progress.progress = data.get("progress", 0.0)
 
-            pdf_path = storage_dir / f"{job_id}.pdf"
-            if pdf_path.exists():
+            pdf_path = _safe_job_path(storage_dir, job_id, ".pdf")
+            if pdf_path is not None and pdf_path.exists():
                 try:
                     with open(pdf_path, "rb") as pf:
                         job.pdf_bytes = pf.read()
@@ -247,6 +300,11 @@ class JobManager:
         config: JobConfig,
     ) -> SummarizationJob:
         """Create a new summarization job."""
+        self.cleanup_expired()
+        while len(self.jobs) >= self.max_jobs:
+            oldest_id = min(self.jobs.keys(), key=lambda jid: self.jobs[jid].created_at)
+            self.delete_job(oldest_id)
+
         job_id = str(uuid.uuid4())
         job = SummarizationJob(
             job_id=job_id,
@@ -266,6 +324,8 @@ class JobManager:
 
     def get_job(self, job_id: str) -> Optional[SummarizationJob]:
         """Get job by ID from memory or persistent storage."""
+        if not is_valid_job_id(job_id):
+            return None
         job = self.jobs.get(job_id)
         if job:
             return job
@@ -273,12 +333,15 @@ class JobManager:
 
     def delete_job(self, job_id: str):
         """Delete a job from memory and storage."""
+        if not is_valid_job_id(job_id):
+            return
         if job_id in self.jobs:
             del self.jobs[job_id]
         try:
             storage_dir = self._get_storage_dir()
-            for p in (storage_dir / f"{job_id}.json", storage_dir / f"{job_id}.pdf"):
-                if p.exists():
+            for suffix in (".json", ".pdf"):
+                p = _safe_job_path(storage_dir, job_id, suffix)
+                if p is not None and p.exists():
                     p.unlink()
         except Exception:
             pass
@@ -454,8 +517,22 @@ class JobManager:
                 user_prompt,
                 max_tokens
             )
+        elif config.LLM_PROVIDER == "anthropic":
+            raw_text = await asyncio.to_thread(
+                self._synthesize_with_anthropic,
+                system_prompt,
+                user_prompt,
+                max_tokens
+            )
+        elif config.LLM_PROVIDER == "ollama":
+            raw_text = await asyncio.to_thread(
+                self._synthesize_with_ollama,
+                system_prompt,
+                user_prompt,
+                max_tokens
+            )
         else:
-            raw_text = "No LLM configured. Please configure an LLM provider."
+            raw_text = self._synthesize_without_llm(sources)
         
         elapsed = time.perf_counter() - t_start
         logger.info(
@@ -580,7 +657,12 @@ Generate your synthesis following the specified format."""
         )
         
         client = llm._get_grok_synthesis_client()
-        
+        last_exc: Exception | None = None
+        last_error_msg = (
+            f"Synthesis failed after {config.SYNTHESIS_MAX_RETRIES} attempts with {config.GROK_MODEL} "
+            f"(timeout={config.SYNTHESIS_TIMEOUT}s). Please try again or reduce document length."
+        )
+
         for attempt in range(config.SYNTHESIS_MAX_RETRIES):
             try:
                 t_start = time.perf_counter()
@@ -595,14 +677,14 @@ Generate your synthesis following the specified format."""
                     timeout=config.SYNTHESIS_TIMEOUT,
                 )
                 elapsed = time.perf_counter() - t_start
-                
-                result = response.choices[0].message.content.strip()
+
+                result = (response.choices[0].message.content or "").strip()
                 logger.info(
                     "Grok synthesis succeeded [attempt=%d, elapsed=%.2fs, output_chars=%d]",
                     attempt + 1, elapsed, len(result)
                 )
                 return result
-                
+
             except APITimeoutError as e:
                 elapsed = time.perf_counter() - t_start
                 logger.warning(
@@ -610,21 +692,25 @@ Generate your synthesis following the specified format."""
                     attempt + 1, config.SYNTHESIS_MAX_RETRIES, elapsed
                 )
                 if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                    raise RuntimeError(
+                    last_exc = e
+                    last_error_msg = (
                         f"Synthesis request timed out after {config.SYNTHESIS_MAX_RETRIES} attempts. "
                         f"Try reducing the number of sources or document size."
-                    ) from e
-                    
+                    )
+                    break
+
             except (APIConnectionError, RateLimitError) as e:
                 logger.warning(
                     "Grok synthesis transient error [attempt=%d/%d, error=%s]",
                     attempt + 1, config.SYNTHESIS_MAX_RETRIES, type(e).__name__
                 )
                 if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                    raise RuntimeError(
+                    last_exc = e
+                    last_error_msg = (
                         f"Synthesis request failed after {config.SYNTHESIS_MAX_RETRIES} attempts: {type(e).__name__}"
-                    ) from e
-                    
+                    )
+                    break
+
             except APIStatusError as e:
                 # Check if retryable (429, 5xx)
                 if e.status_code in (429, 500, 502, 503, 504):
@@ -633,14 +719,16 @@ Generate your synthesis following the specified format."""
                         attempt + 1, config.SYNTHESIS_MAX_RETRIES, e.status_code
                     )
                     if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                        raise RuntimeError(
+                        last_exc = e
+                        last_error_msg = (
                             f"Synthesis request failed with HTTP {e.status_code} after {config.SYNTHESIS_MAX_RETRIES} attempts"
-                        ) from e
+                        )
+                        break
                 else:
                     # Permanent error (4xx except 429)
                     logger.error("Grok synthesis permanent error [status=%d]: %s", e.status_code, e.message)
                     raise RuntimeError(f"Synthesis request failed: HTTP {e.status_code}") from e
-            
+
             # Exponential backoff with jitter
             if attempt + 1 < config.SYNTHESIS_MAX_RETRIES:
                 delay = min(
@@ -649,7 +737,7 @@ Generate your synthesis following the specified format."""
                 )
                 logger.info("Retrying synthesis in %.2fs...", delay)
                 time.sleep(delay)
-        
+
         # Try fallback to OpenAI or Gemini if Grok failed and fallback is enabled
         if config.SYNTHESIS_FALLBACK_ENABLED:
             if config.OPENAI_API_KEY:
@@ -672,11 +760,8 @@ Generate your synthesis following the specified format."""
                     )
                 except Exception as fallback_error:
                     logger.error("Gemini fallback also failed: %s", str(fallback_error))
-        
-        raise RuntimeError(
-            f"Synthesis failed after {config.SYNTHESIS_MAX_RETRIES} attempts with {config.GROK_MODEL} "
-            f"(timeout={config.SYNTHESIS_TIMEOUT}s). Please try again or reduce document length."
-        )
+
+        raise RuntimeError(last_error_msg) from last_exc
     
     def _synthesize_with_openai(
         self,
@@ -699,7 +784,9 @@ Generate your synthesis following the specified format."""
         )
         
         client = llm._get_openai_synthesis_client()
-        
+        last_exc: Exception | None = None
+        last_error_msg = f"Synthesis failed after {config.SYNTHESIS_MAX_RETRIES} attempts with {config.OPENAI_MODEL}"
+
         for attempt in range(config.SYNTHESIS_MAX_RETRIES):
             try:
                 t_start = time.perf_counter()
@@ -714,14 +801,14 @@ Generate your synthesis following the specified format."""
                     timeout=config.SYNTHESIS_TIMEOUT,
                 )
                 elapsed = time.perf_counter() - t_start
-                
-                result = response.choices[0].message.content.strip()
+
+                result = (response.choices[0].message.content or "").strip()
                 logger.info(
                     "OpenAI synthesis succeeded [attempt=%d, elapsed=%.2fs, output_chars=%d]",
                     attempt + 1, elapsed, len(result)
                 )
                 return result
-                
+
             except APITimeoutError as e:
                 elapsed = time.perf_counter() - t_start
                 logger.warning(
@@ -729,21 +816,25 @@ Generate your synthesis following the specified format."""
                     attempt + 1, config.SYNTHESIS_MAX_RETRIES, elapsed
                 )
                 if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                    raise RuntimeError(
+                    last_exc = e
+                    last_error_msg = (
                         f"Synthesis request timed out after {config.SYNTHESIS_MAX_RETRIES} attempts. "
                         f"Try reducing the number of sources or document size."
-                    ) from e
-                    
+                    )
+                    break
+
             except (APIConnectionError, RateLimitError) as e:
                 logger.warning(
                     "OpenAI synthesis transient error [attempt=%d/%d, error=%s]",
                     attempt + 1, config.SYNTHESIS_MAX_RETRIES, type(e).__name__
                 )
                 if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                    raise RuntimeError(
+                    last_exc = e
+                    last_error_msg = (
                         f"Synthesis request failed after {config.SYNTHESIS_MAX_RETRIES} attempts: {type(e).__name__}"
-                    ) from e
-                    
+                    )
+                    break
+
             except APIStatusError as e:
                 if e.status_code in (429, 500, 502, 503, 504):
                     logger.warning(
@@ -751,13 +842,15 @@ Generate your synthesis following the specified format."""
                         attempt + 1, config.SYNTHESIS_MAX_RETRIES, e.status_code
                     )
                     if attempt + 1 >= config.SYNTHESIS_MAX_RETRIES:
-                        raise RuntimeError(
+                        last_exc = e
+                        last_error_msg = (
                             f"Synthesis request failed with HTTP {e.status_code} after {config.SYNTHESIS_MAX_RETRIES} attempts"
-                        ) from e
+                        )
+                        break
                 else:
                     logger.error("OpenAI synthesis permanent error [status=%d]: %s", e.status_code, e.message)
                     raise RuntimeError(f"Synthesis request failed: HTTP {e.status_code}") from e
-            
+
             # Exponential backoff with jitter
             if attempt + 1 < config.SYNTHESIS_MAX_RETRIES:
                 delay = min(
@@ -766,15 +859,15 @@ Generate your synthesis following the specified format."""
                 )
                 logger.info("Retrying synthesis in %.2fs...", delay)
                 time.sleep(delay)
-        
+
         if config.SYNTHESIS_FALLBACK_ENABLED and config.GEMINI_API_KEY:
             logger.info("OpenAI synthesis failed, attempting fallback to Gemini")
             try:
                 return self._synthesize_with_gemini(system_prompt, user_prompt, max_tokens)
             except Exception as e:
                 logger.error("Gemini fallback also failed: %s", e)
-        
-        raise RuntimeError(f"Synthesis failed after {config.SYNTHESIS_MAX_RETRIES} attempts with {config.OPENAI_MODEL}")
+
+        raise RuntimeError(last_error_msg) from last_exc
     
     def _synthesize_with_gemini(
         self,
@@ -796,7 +889,46 @@ Generate your synthesis following the specified format."""
                 max_output_tokens=max_tokens,
             ),
         )
-        return response.text.strip()
+        return (response.text or "").strip()
+
+    def _synthesize_with_anthropic(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+    ) -> str:
+        """Synthesize using Anthropic Claude."""
+        if not config.ANTHROPIC_API_KEY:
+            raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+        import anthropic
+
+        client = anthropic.Anthropic(api_key=config.ANTHROPIC_API_KEY, timeout=config.SYNTHESIS_TIMEOUT)
+        response = client.messages.create(
+            model=config.ANTHROPIC_MODEL,
+            max_tokens=max_tokens,
+            system=system_prompt,
+            messages=[{"role": "user", "content": user_prompt}],
+        )
+        return (response.content[0].text or "").strip()
+
+    def _synthesize_with_ollama(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+    ) -> str:
+        """Synthesize using Ollama local endpoint."""
+        from . import llm
+        return llm._complete_ollama(user_prompt, system_prompt)
+
+    def _synthesize_without_llm(self, sources: list[ExtractedSource]) -> str:
+        """Offline fallback summary when LLM_PROVIDER is 'none'."""
+        lines = ["# Document Summary (Offline Mode)\n"]
+        for src in sources:
+            title = src.metadata.filename or src.metadata.title or src.metadata.url or "Source"
+            lines.append(f"## {title}\n")
+            lines.append((src.text or "")[:800].strip() + "\n")
+        return "\n".join(lines)
     
     def _extract_citations(
         self,
@@ -815,7 +947,7 @@ Generate your synthesis following the specified format."""
         # Build source mapping for validation
         source_map = {}
         for src in sources:
-            if src.metadata.source_type.value == "pdf":
+            if _is_pdf_source(src):
                 source_map[src.metadata.filename.lower()] = {
                     "filename": src.metadata.filename,
                     "title": src.metadata.title,
@@ -893,7 +1025,7 @@ Generate your synthesis following the specified format."""
         # Convert ExtractedSource to format expected by pdf_generator
         pdf_sources = []
         for src in sources:
-            if src.metadata.source_type.value == "pdf":
+            if _is_pdf_source(src):
                 # Mock ExtractedPDF object
                 from .pdf_handler import ExtractedPDF, PDFPage
                 pdf_obj = ExtractedPDF(

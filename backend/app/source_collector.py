@@ -15,6 +15,7 @@ from enum import Enum
 from typing import Any
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
 
 from . import config
@@ -125,7 +126,7 @@ def is_safe_url(url: str) -> tuple[bool, str]:
     if lower_host in ("localhost", "metadata.google.internal", "instance-data"):
         return False, f"Prohibited host: {hostname}"
 
-    internal_suffixes = (".local", ".lan", ".internal", ".corp", ".home", ".arpa", ".biz")
+    internal_suffixes = (".local", ".lan", ".internal", ".corp", ".home", ".arpa")
     if any(lower_host.endswith(suffix) for suffix in internal_suffixes):
         return False, f"Private/internal domain blocked: {hostname}"
 
@@ -178,23 +179,100 @@ def extract_domain(url: str) -> str:
 MAX_RESPONSE_SIZE = 10 * 1024 * 1024  # 10 MB maximum webpage payload
 
 
+class SSRFBlockedError(httpcore.ConnectError):
+    """Raised when a connect-time DNS or socket check blocks a prohibited destination."""
+
+
+class _SSRFProtectedNetworkBackend(httpcore.AnyIOBackend):
+    """Async network backend that validates resolved IPs and pins connections to the validated IP."""
+
+    async def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options=None,
+    ):
+        clean_host = (host or "").strip("[]")
+        pinned_ip: str | None = None
+
+        try:
+            direct_ip = ipaddress.ip_address(clean_host)
+            is_bad, reason = _is_prohibited_ip(direct_ip)
+            if is_bad:
+                raise SSRFBlockedError(f"Connected to prohibited destination: {reason}")
+            pinned_ip = str(direct_ip)
+        except ValueError:
+            # Hostname: resolve asynchronously and validate every returned IP
+            loop = asyncio.get_running_loop()
+            try:
+                addr_info = await loop.getaddrinfo(clean_host, port, type=socket.SOCK_STREAM)
+            except Exception as exc:
+                raise SSRFBlockedError(f"DNS resolution failed for {clean_host}: {exc}") from exc
+
+            if not addr_info:
+                raise SSRFBlockedError(f"DNS resolution returned no addresses for {clean_host}")
+
+            for entry in addr_info:
+                ip_str = entry[4][0]
+                try:
+                    resolved_ip = ipaddress.ip_address(ip_str)
+                except ValueError as exc:
+                    raise SSRFBlockedError(f"Invalid resolved IP '{ip_str}' for {clean_host}") from exc
+                is_bad, reason = _is_prohibited_ip(resolved_ip)
+                if is_bad:
+                    raise SSRFBlockedError(f"Connected to prohibited destination: {reason}")
+                if pinned_ip is None:
+                    pinned_ip = str(resolved_ip)
+
+        if not pinned_ip:
+            raise SSRFBlockedError(f"No valid IP resolved for {clean_host}")
+
+        stream = await super().connect_tcp(
+            pinned_ip,
+            port,
+            timeout=timeout,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+
+        # Belt-and-suspenders post-connect peer check (fail closed)
+        try:
+            raw_sock = stream.get_extra_info("socket")
+            if raw_sock is not None:
+                peer = raw_sock.getpeername()
+                if not peer or not peer[0]:
+                    await stream.aclose()
+                    raise SSRFBlockedError("Connected socket peer address could not be validated")
+                peer_ip = ipaddress.ip_address(peer[0])
+                is_bad, reason = _is_prohibited_ip(peer_ip)
+                if is_bad:
+                    await stream.aclose()
+                    raise SSRFBlockedError(f"Connected to prohibited destination: {reason}")
+        except SSRFBlockedError:
+            raise
+        except Exception as exc:
+            await stream.aclose()
+            raise SSRFBlockedError(f"Connected socket validation failed: {exc}") from exc
+
+        return stream
+
+
+def _create_ssrf_safe_transport() -> httpx.AsyncHTTPTransport:
+    """Create an httpx AsyncHTTPTransport with connect-time SSRF protection."""
+    transport = httpx.AsyncHTTPTransport(trust_env=False)
+    transport._pool._network_backend = _SSRFProtectedNetworkBackend()
+    return transport
+
+
 async def fetch_webpage(url: str, timeout: float = 30.0) -> tuple[str, str, str]:
-    """Fetch webpage content and extract text with redirect and SSRF protection.
+    """Fetch webpage content and extract text with redirect, DNS-rebinding, and size protection.
 
     Returns: (title, extracted_text, error)
     """
     current_url = url.strip()
-    is_valid, error = is_safe_url(current_url)
-    if not is_valid:
-        return "", "", error
-
-    parsed = urlparse(current_url)
-    original_host = (parsed.hostname or "").lower()
-    original_ip = ""
-    try:
-        original_ip = str(ipaddress.ip_address(original_host))
-    except ValueError:
-        original_ip = ""
+    is_valid, error = await asyncio.to_thread(is_safe_url, current_url)
     if not is_valid:
         return "", "", error
 
@@ -207,73 +285,84 @@ async def fetch_webpage(url: str, timeout: float = 30.0) -> tuple[str, str, str]
     }
 
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+        transport = _create_ssrf_safe_transport()
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=transport,
+        ) as client:
             while True:
-                response = await client.get(current_url, headers=headers)
+                async with client.stream("GET", current_url, headers=headers) as response:
+                    # Check for redirects and validate each hop
+                    if response.status_code in (301, 302, 303, 307, 308):
+                        redirect_count += 1
+                        if redirect_count > max_redirects:
+                            return "", "", "Too many redirects"
 
-                # Check for redirects and validate each hop
-                if response.status_code in (301, 302, 303, 307, 308):
-                    redirect_count += 1
-                    if redirect_count > max_redirects:
-                        return "", "", "Too many redirects"
+                        location = response.headers.get("location")
+                        if not location:
+                            return "", "", "Redirect missing Location header"
 
-                    location = response.headers.get("location")
-                    if not location:
-                        return "", "", "Redirect missing Location header"
+                        next_url = urljoin(current_url, location)
 
-                    next_url = urljoin(current_url, location)
+                        # Validate destination before the next network hop.
+                        is_next_valid, next_error = await asyncio.to_thread(is_safe_url, next_url)
+                        if not is_next_valid:
+                            return "", "", f"Redirect to prohibited destination blocked: {next_error}"
 
-                    # Validate destination before the next network hop.
-                    is_next_valid, next_error = is_safe_url(next_url)
-                    if not is_next_valid:
-                        return "", "", f"Redirect to prohibited destination blocked: {next_error}"
+                        current_url = next_url
+                        continue
 
-                    # Final safety check: ensure the resolved next hop
-                    # is not a different private destination than the one validated.
-                    current_url = next_url
-                    continue
+                    response.raise_for_status()
 
-                response.raise_for_status()
+                    # Check Content-Length header BEFORE streaming body bytes
+                    content_length = response.headers.get("content-length")
+                    if content_length:
+                        try:
+                            if int(content_length) > MAX_RESPONSE_SIZE:
+                                return "", "", f"Response size exceeds limit of {MAX_RESPONSE_SIZE} bytes"
+                        except (ValueError, TypeError):
+                            pass
 
-                # Check Content-Length header against max size limit
-                content_length = response.headers.get("content-length")
-                if content_length:
-                    try:
-                        if int(content_length) > MAX_RESPONSE_SIZE:
+                    if response.history:
+                        for hop in response.history:
+                            hop_url = str(hop.request.url)
+                            ok, _ = await asyncio.to_thread(is_safe_url, hop_url)
+                            if not ok:
+                                return "", "", "Redirect hop failed SSRF validation"
+
+                    # Inspect actual connected socket if exposed (fail closed)
+                    net_stream = getattr(response, "extensions", {}).get("network_stream") if hasattr(response, "extensions") else None
+                    raw_sock = getattr(response, "raw_socket", None)
+                    if raw_sock is None and net_stream is not None and hasattr(net_stream, "get_extra_info"):
+                        raw_sock = net_stream.get_extra_info("socket")
+
+                    if raw_sock is not None:
+                        try:
+                            peer = raw_sock.getpeername()
+                            if not peer or not peer[0]:
+                                return "", "", "Connected socket peer address could not be validated"
+                            peer_ip = ipaddress.ip_address(peer[0])
+                            is_bad, reason = _is_prohibited_ip(peer_ip)
+                            if is_bad:
+                                return "", "", f"Connected to prohibited destination: {reason}"
+                        except Exception as e:
+                            return "", "", f"Connected socket validation failed: {e}"
+
+                    # Stream body incrementally and enforce MAX_RESPONSE_SIZE
+                    chunks: list[bytes] = []
+                    total_bytes = 0
+                    async for chunk in response.aiter_bytes(chunk_size=65536):
+                        total_bytes += len(chunk)
+                        if total_bytes > MAX_RESPONSE_SIZE:
                             return "", "", f"Response size exceeds limit of {MAX_RESPONSE_SIZE} bytes"
-                    except (ValueError, TypeError):
-                        pass
+                        chunks.append(chunk)
 
-                # Check actual body length against max size limit
-                if hasattr(response, "content") and len(response.content) > MAX_RESPONSE_SIZE:
-                    return "", "", f"Response size exceeds limit of {MAX_RESPONSE_SIZE} bytes"
+                    raw_body = b"".join(chunks)
+                    encoding = getattr(response, "encoding", None) or "utf-8"
+                    html = raw_body.decode(encoding, errors="replace")
 
-                if response.history:
-                    for hop in response.history:
-                        hop_url = str(hop.request.url)
-                        ok, _ = is_safe_url(hop_url)
-                        if not ok:
-                            return "", "", "Redirect hop failed SSRF validation"
-
-                # Final SSRF guard: validate the actual resolved socket address
-                # that httpx connected to. This catches DNS rebinding that
-                # changes between validation and the real TCP handshake.
-                # Must FAIL CLOSED if socket inspection raises an exception.
-                if hasattr(response, "raw_socket") and response.raw_socket is not None:
-                    try:
-                        peer = response.raw_socket.getpeername()
-                        if not peer or not peer[0]:
-                            return "", "", "Connected socket peer address could not be validated"
-                        peer_ip = ipaddress.ip_address(peer[0])
-                        is_bad, reason = _is_prohibited_ip(peer_ip)
-                        if is_bad:
-                            return "", "", f"Connected to prohibited destination: {reason}"
-                    except Exception as e:
-                        # FAIL CLOSED: Never ignore or swallow socket validation errors
-                        return "", "", f"Connected socket validation failed: {e}"
-
-                html = response.text
-                title, text = extract_content(html, url=current_url)
+                title, text = await asyncio.to_thread(extract_content, html, url=current_url)
 
                 if not text or len(text) < 50:
                     return title, "", "No meaningful content extracted"

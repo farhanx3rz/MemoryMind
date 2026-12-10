@@ -218,7 +218,7 @@ class ResearchSummarizer {
         try {
             const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
             
-            if (!tab?.url || !tab.url.startsWith('http')) {
+            if (!tab?.url || !this.isValidUrl(tab.url)) {
                 this.showError('Cannot add current page. Make sure it\'s a regular webpage.');
                 return;
             }
@@ -281,25 +281,55 @@ class ResearchSummarizer {
     createSourceElement(source, index) {
         const div = document.createElement('div');
         div.className = 'source-item';
-        
-        let statusBadge = '';
-        if (source.status === 'processing') statusBadge = '<span class="badge processing">Processing...</span>';
-        if (source.status === 'error') statusBadge = `<span class="badge error">Error: ${source.error || 'Failed'}</span>`;
-        if (source.status === 'ready') statusBadge = '<span class="badge success">Ready</span>';
-        
-        div.innerHTML = `
-            <div class="source-info">
-                <div class="source-title">${source.title}</div>
-                ${source.url ? `<div class="source-url">${source.url}</div>` : ''}
-                ${source.filename ? `<div class="source-filename">${source.filename}</div>` : ''}
-                ${statusBadge}
-            </div>
-            <div class="source-actions">
-                <button class="btn-small btn-remove" data-index="${index}">Remove</button>
-            </div>
-        `;
-        
-        div.querySelector('.btn-remove').addEventListener('click', () => this.removeSource(index));
+
+        const infoDiv = document.createElement('div');
+        infoDiv.className = 'source-info';
+
+        const titleDiv = document.createElement('div');
+        titleDiv.className = 'source-title';
+        titleDiv.textContent = source.title || 'Untitled';
+        infoDiv.appendChild(titleDiv);
+
+        if (source.url) {
+            const urlDiv = document.createElement('div');
+            urlDiv.className = 'source-url';
+            urlDiv.textContent = source.url;
+            infoDiv.appendChild(urlDiv);
+        }
+        if (source.filename) {
+            const fileDiv = document.createElement('div');
+            fileDiv.className = 'source-filename';
+            fileDiv.textContent = source.filename;
+            infoDiv.appendChild(fileDiv);
+        }
+
+        if (source.status === 'processing' || source.status === 'error' || source.status === 'ready') {
+            const badge = document.createElement('span');
+            if (source.status === 'processing') {
+                badge.className = 'badge processing';
+                badge.textContent = 'Processing...';
+            } else if (source.status === 'error') {
+                badge.className = 'badge error';
+                badge.textContent = `Error: ${source.error || 'Failed'}`;
+            } else {
+                badge.className = 'badge success';
+                badge.textContent = 'Ready';
+            }
+            infoDiv.appendChild(badge);
+        }
+
+        const actionsDiv = document.createElement('div');
+        actionsDiv.className = 'source-actions';
+        const removeBtn = document.createElement('button');
+        removeBtn.type = 'button';
+        removeBtn.className = 'btn-small btn-remove';
+        removeBtn.dataset.index = String(index);
+        removeBtn.textContent = 'Remove';
+        removeBtn.addEventListener('click', () => this.removeSource(index));
+        actionsDiv.appendChild(removeBtn);
+
+        div.appendChild(infoDiv);
+        div.appendChild(actionsDiv);
         return div;
     }
     
@@ -316,7 +346,7 @@ class ResearchSummarizer {
             summary_style: this.elements.summaryStyle.value,
             topic: this.elements.topicInput.value.trim(),
             max_length: parseInt(this.elements.maxLengthInput.value) || 2000,
-            urls: this.sources.filter(s => s.type === 'webpage').map(s => s.url)
+            urls: this.sources.filter(s => s.type === 'webpage' || s.type === 'current_page').map(s => s.url)
         };
         const pdfSources = this.sources.filter(s => s.type === 'uploaded_pdf');
         
@@ -504,7 +534,7 @@ class ResearchSummarizer {
             if (!res.ok) throw new Error(`Failed to load PDF (${res.status})`);
             const blob = await res.blob();
             const blobUrl = URL.createObjectURL(blob);
-            window.open(blobUrl, '_blank');
+            window.open(blobUrl, '_blank', 'noopener,noreferrer');
             setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
         } catch (err) {
             this.showError(`Failed to open PDF: ${err.message}`);

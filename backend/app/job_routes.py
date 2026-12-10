@@ -8,7 +8,7 @@ from typing import Any
 from fastapi import Depends, File, HTTPException, Request, UploadFile, Form
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from fastapi.responses import Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import config
 from .main import verify_local_auth
@@ -23,7 +23,7 @@ class CreateJobRequest(BaseModel):
     urls: list[str] = []
     summary_style: str = "detailed"
     topic: str | None = None
-    max_length: int | None = None
+    max_length: int | None = Field(default=None, ge=100, le=20000)
 
 
 class CreateJobResponse(BaseModel):
@@ -47,7 +47,6 @@ class JobStatusResponse(BaseModel):
 async def create_job(
     request: CreateJobRequest,
     files: list[UploadFile] | None = None,
-    _auth = Depends(verify_local_auth),
 ) -> CreateJobResponse:
     if not config.is_active():
         raise HTTPException(
@@ -91,12 +90,12 @@ async def create_job(
 
     job_config = JobConfig(summary_style=style, topic=request.topic or "", max_length=request.max_length)
     job = manager.create_job(collection, job_config)
-    asyncio.create_task(manager.process_job(job.job_id))
+    manager.start_job(job.job_id)
 
     return CreateJobResponse(job_id=job.job_id, status=job.progress.stage.value, message="Job created")
 
 
-async def get_job_status(job_id: str, _auth = Depends(verify_local_auth)) -> JobStatusResponse:
+async def get_job_status(job_id: str) -> JobStatusResponse:
     if not config.is_active():
         raise HTTPException(
             status_code=403,
@@ -107,12 +106,17 @@ async def get_job_status(job_id: str, _auth = Depends(verify_local_auth)) -> Job
     job = manager.get_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    sources_summary = (
+        job.sources.get_source_summary()
+        if job.sources.sources or not job.persisted_sources_summary
+        else job.persisted_sources_summary
+    )
     return JobStatusResponse(
         job_id=job.job_id,
         status=job.progress.stage.value,
         progress=job.progress.progress,
         message=job.progress.message,
-        sources_summary=job.sources.get_source_summary(),
+        sources_summary=sources_summary,
         error=job.error,
         has_pdf=len(job.pdf_bytes) > 0,
         pdf_size=len(job.pdf_bytes),
@@ -120,7 +124,7 @@ async def get_job_status(job_id: str, _auth = Depends(verify_local_auth)) -> Job
     )
 
 
-async def download_job_pdf(job_id: str, _auth = Depends(verify_local_auth)) -> Response:
+async def download_job_pdf(job_id: str) -> Response:
     if not config.is_active():
         raise HTTPException(
             status_code=403,
@@ -135,10 +139,16 @@ async def download_job_pdf(job_id: str, _auth = Depends(verify_local_auth)) -> R
         raise HTTPException(status_code=422, detail="PDF not yet generated")
 
     filename = job.get_report_filename()
+    ascii_fallback = (
+        filename.encode("ascii", "ignore").decode("ascii").replace('"', "").replace("\\", "").strip()
+        or "summary-report.pdf"
+    )
+    if not ascii_fallback.lower().endswith(".pdf"):
+        ascii_fallback = f"{ascii_fallback}.pdf"
     from urllib.parse import quote
     encoded_filename = quote(filename)
     headers = {
-        "Content-Disposition": f'inline; filename="{filename}"; filename*=UTF-8\'\'{encoded_filename}'
+        "Content-Disposition": f'inline; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_filename}'
     }
     return Response(content=job.pdf_bytes, media_type="application/pdf", headers=headers)
 

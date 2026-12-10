@@ -12,8 +12,9 @@
   ],
   "host_permissions": [
     "http://127.0.0.1:8000/*",
-    "<all_urls>",
-    "file:///*"
+    "http://*/*",
+    "https://*/*",
+    "file:///*.pdf"
   ],
   "background": {
     "service_worker": "background/service-worker.js",
@@ -34,18 +35,5 @@
     "32": "icons/icon32.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
-  },
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "pdfsummarizer/pdf.html",
-        "pdfsummarizer/pdf.js",
-        "pdfsummarizer/pdf.css",
-        "research/research.html",
-        "research/research.js",
-        "research/research.css"
-      ],
-      "matches": ["<all_urls>"]
-    }
-  ]
+  }
 }

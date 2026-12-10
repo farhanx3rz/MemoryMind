@@ -112,64 +112,79 @@ export async function askQuestionStream(question, onToken, onDone, timeoutMs = 4
     headers["X-API-Key"] = API_AUTH_TOKEN;
   }
 
-  let response;
   try {
-    response = await fetch(`${API_BASE}/ask/stream`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ question }),
-      signal: controller.signal,
-    });
-  } catch (err) {
-    if (err.name === "AbortError") {
-      throw new ApiError(408, "The request timed out while waiting for a response.");
+    let response;
+    try {
+      response = await fetch(`${API_BASE}/ask/stream`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ question }),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (err.name === "AbortError") {
+        throw new ApiError(408, "The request timed out while waiting for a response.");
+      }
+      throw new OfflineError(OFFLINE_MESSAGE);
     }
-    throw new OfflineError(OFFLINE_MESSAGE);
-  } finally {
-    clearTimeout(timeoutId);
-  }
 
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null);
-    throw new ApiError(response.status, readableDetail(payload, response.status));
-  }
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new ApiError(response.status, readableDetail(payload, response.status));
+    }
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop();
 
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const event = JSON.parse(trimmed);
-        if (event.type === "token" && onToken) {
-          onToken(event.token);
-        } else if (event.type === "done" && onDone) {
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          let event;
+          try {
+            event = JSON.parse(trimmed);
+          } catch {
+            continue;
+          }
+          if (event.type === "error") {
+            throw new ApiError(502, event.error || "Stream failed.");
+          } else if (event.type === "token" && onToken) {
+            onToken(event.token);
+          } else if (event.type === "done" && onDone) {
+            onDone(event);
+          }
+        }
+      }
+
+      if (buffer.trim()) {
+        let event = null;
+        try {
+          event = JSON.parse(buffer.trim());
+        } catch {
+          event = null;
+        }
+        if (event?.type === "error") {
+          throw new ApiError(502, event.error || "Stream failed.");
+        } else if (event?.type === "done" && onDone) {
           onDone(event);
         }
-      } catch {
-        // Ignore unparseable chunks
       }
-    }
-  }
-
-  if (buffer.trim()) {
-    try {
-      const event = JSON.parse(buffer.trim());
-      if (event.type === "done" && onDone) {
-        onDone(event);
+    } catch (err) {
+      if (err.name === "AbortError") {
+        throw new ApiError(408, "The request timed out while streaming a response.");
       }
-    } catch {
-      // Ignore
+      throw err;
     }
+  } finally {
+    clearTimeout(timeoutId);
   }
 }
 

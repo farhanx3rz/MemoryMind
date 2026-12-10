@@ -466,7 +466,9 @@ async function handleRemember() {
         const blob = new Blob([pdfData.bytes], { type: 'application/pdf' });
         const formData = new FormData();
         formData.append('file', blob, pdfData.filename);
-        formData.append('source_url', pdfData.url);
+        if (pdfData.url && isSafeHttpUrl(pdfData.url)) {
+          formData.append('source_url', pdfData.url);
+        }
         formData.append('source_title', pdfData.filename);
         
         const pdfHeaders = {};
@@ -481,7 +483,11 @@ async function handleRemember() {
         });
         
         if (!response.ok) {
-          throw new Error(`Failed to save PDF: ${response.status}`);
+          const errPayload = await response.json().catch(() => null);
+          const detail = typeof errPayload?.detail === "string"
+            ? errPayload.detail
+            : `Failed to save PDF (${response.status})`;
+          throw new Error(detail);
         }
         
         const data = await response.json();
@@ -770,12 +776,21 @@ const summaryError = document.getElementById("summary-error");
 
 let summarySources = [];
 let summaryJobId = null;
+let summaryPollInterval = null;
+
+function stopSummaryPolling() {
+  if (summaryPollInterval) {
+    clearInterval(summaryPollInterval);
+    summaryPollInterval = null;
+  }
+}
 
 function showSummarizeView() {
   showView("summarize-view");
 }
 
 function showMainView() {
+  stopSummaryPolling();
   showView("main-view");
 }
 
@@ -1043,15 +1058,18 @@ generateSummaryBtn?.addEventListener("click", async () => {
     summaryProgressMessage.textContent = "Processing sources...";
     
     // Poll for completion (bounded: max 15 minutes)
+    stopSummaryPolling();
     const pollStartTime = Date.now();
     const maxPollMs = 15 * 60 * 1000;
+    let consecutivePollErrors = 0;
+    const maxPollErrors = 5;
     const pollHeaders = {};
     if (API_AUTH_TOKEN) {
       pollHeaders["X-API-Key"] = API_AUTH_TOKEN;
     }
-    const poll = setInterval(async () => {
+    summaryPollInterval = setInterval(async () => {
       if (Date.now() - pollStartTime > maxPollMs) {
-        clearInterval(poll);
+        stopSummaryPolling();
         showSummaryError("Job polling timed out after 15 minutes.");
         summaryProgress.hidden = true;
         generateSummaryBtn.disabled = false;
@@ -1061,25 +1079,54 @@ generateSummaryBtn?.addEventListener("click", async () => {
         const statusRes = await fetch(`${API_BASE}/jobs/${summaryJobId}/status`, {
           headers: pollHeaders,
         });
+        if (!statusRes.ok) {
+          const errPayload = await statusRes.json().catch(() => null);
+          const detail = typeof errPayload?.detail === "string"
+            ? errPayload.detail
+            : `Job status check failed (${statusRes.status})`;
+          if (statusRes.status === 401 || statusRes.status === 403 || statusRes.status === 404) {
+            stopSummaryPolling();
+            showSummaryError(detail);
+            summaryProgress.hidden = true;
+            generateSummaryBtn.disabled = false;
+            return;
+          }
+          consecutivePollErrors++;
+          if (consecutivePollErrors >= maxPollErrors) {
+            stopSummaryPolling();
+            showSummaryError(detail);
+            summaryProgress.hidden = true;
+            generateSummaryBtn.disabled = false;
+          }
+          return;
+        }
+        consecutivePollErrors = 0;
         const status = await statusRes.json();
-        
-        summaryProgressFill.style.width = `${status.progress * 100}%`;
+
+        const pct = Number.isFinite(Number(status.progress)) ? Math.max(0, Math.min(100, Number(status.progress) * 100)) : 0;
+        summaryProgressFill.style.width = `${pct}%`;
         summaryProgressMessage.textContent = status.message || "Processing...";
-        
+
         if (status.status === "completed") {
-          clearInterval(poll);
+          stopSummaryPolling();
           summaryProgress.hidden = true;
           summaryResult.hidden = false;
           summaryResultMessage.textContent = `Completed with ${status.sources_summary?.successful || 0} sources`;
           generateSummaryBtn.disabled = false;
         } else if (status.status === "failed" || status.status === "expired") {
-          clearInterval(poll);
+          stopSummaryPolling();
           showSummaryError(status.message || "Job failed");
           summaryProgress.hidden = true;
           generateSummaryBtn.disabled = false;
         }
       } catch (err) {
-        // ignore transient network errors during polling
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= maxPollErrors) {
+          stopSummaryPolling();
+          showSummaryError("Lost connection to MemoryMind backend while polling job status.");
+          summaryProgress.hidden = true;
+          generateSummaryBtn.disabled = false;
+        }
       }
     }, 1000);
     
@@ -1112,20 +1159,10 @@ viewPdfBtn?.addEventListener("click", async () => {
   }
 });
 
-// Store job in localStorage for persistence
-setInterval(() => {
-  if (summaryJobId) {
-    localStorage.setItem('summarize_job_id', summaryJobId);
-  }
-}, 2000);
-
-// Restore job on load
-const savedJobId = localStorage.getItem('summarize_job_id');
-if (savedJobId) {
-  // Could restore, but keep simple
-}
-
 // --- First-Run Activation & Settings Management -----------------------------
+
+document.getElementById("activation-form")?.addEventListener("submit", (e) => e.preventDefault());
+document.getElementById("settings-provider-form")?.addEventListener("submit", (e) => e.preventDefault());
 
 function getProviderDisplayName(providerId) {
   const map = {

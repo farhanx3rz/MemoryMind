@@ -3,12 +3,15 @@ from __future__ import annotations
 """Storing and hybrid-retrieving RECALL memories."""
 
 import concurrent.futures
+import contextlib
 import json
 import logging
 import re
 import sqlite3
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -52,15 +55,26 @@ def get_embedding_model() -> SentenceTransformer:
     return _model
 
 
+_chroma_client = None
+_chroma_client_path: Path | None = None
+_chroma_client_lock = threading.Lock()
+
+
 def get_client() -> Client:
+    global _chroma_client, _chroma_client_path
     try:
         import chromadb
     except ImportError as exc:
         raise RuntimeError(
             "Vector storage requires chromadb. Install backend/requirements.txt."
         ) from exc
-    config.CHROMA_PATH.mkdir(parents=True, exist_ok=True)
-    return chromadb.PersistentClient(path=str(config.CHROMA_PATH))
+    resolved_path = config.CHROMA_PATH.resolve()
+    with _chroma_client_lock:
+        if _chroma_client is None or _chroma_client_path != resolved_path:
+            resolved_path.mkdir(parents=True, exist_ok=True)
+            _chroma_client = chromadb.PersistentClient(path=str(resolved_path))
+            _chroma_client_path = resolved_path
+        return _chroma_client
 
 
 def get_collection() -> Collection:
@@ -76,7 +90,9 @@ def get_collection() -> Collection:
         )
 
 
-_embedding_cache: dict[str, list[float]] = {}
+_EMBEDDING_CACHE_MAX = 20000
+_embedding_cache: OrderedDict[str, list[float]] = OrderedDict()
+_embedding_cache_lock = threading.Lock()
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
@@ -84,18 +100,19 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     if not texts:
         return []
 
-    global _embedding_cache
     results: list[list[float] | None] = [None] * len(texts)
     missing_indices: list[int] = []
     missing_texts: list[str] = []
 
-    for idx, text in enumerate(texts):
-        cached = _embedding_cache.get(text)
-        if cached is not None:
-            results[idx] = cached
-        else:
-            missing_indices.append(idx)
-            missing_texts.append(text)
+    with _embedding_cache_lock:
+        for idx, text in enumerate(texts):
+            cached = _embedding_cache.get(text)
+            if cached is not None:
+                _embedding_cache.move_to_end(text)
+                results[idx] = cached
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(text)
 
     if missing_texts:
         vectors = get_embedding_model().encode(
@@ -103,11 +120,16 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
             batch_size=64,
             show_progress_bar=False,
         )
-        for idx, text, vec in zip(missing_indices, missing_texts, vectors):
-            vec_list = vec.tolist()
-            if len(_embedding_cache) < 20000:
+        with _embedding_cache_lock:
+            for idx, text, vec in zip(missing_indices, missing_texts, vectors):
+                vec_list = vec.tolist()
+                if text in _embedding_cache:
+                    _embedding_cache.move_to_end(text)
+                else:
+                    if len(_embedding_cache) >= _EMBEDDING_CACHE_MAX:
+                        _embedding_cache.popitem(last=False)
                 _embedding_cache[text] = vec_list
-            results[idx] = vec_list
+                results[idx] = vec_list
 
     return [r for r in results if r is not None]
 
@@ -610,8 +632,8 @@ def _parse_topics(metadata: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _parse_dynamic_tags(metadata: dict[str, Any]) -> list[dict[str, Any]]:
-    """Read Grok tags; legacy records return no dynamic tags."""
-    if metadata.get("topics"):
+    """Read Grok tags; legacy records (lacking a topics key) return no dynamic tags."""
+    if "topics" in metadata:
         return _parse_json_list(metadata.get("tags"))
     return []
 
@@ -655,31 +677,37 @@ def _levenshtein_distance(s1: str, s2: str) -> int:
 
 
 _vocab_cache: set[str] | None = None
+_vocab_cache_lock = threading.Lock()
 
 
 def get_vocab_cache() -> set[str]:
     """In-memory cache of entity/title keywords extracted from saved memories."""
     global _vocab_cache
-    if _vocab_cache is None:
-        try:
-            with get_fts_connection() as conn:
-                title_rows = conn.execute("SELECT DISTINCT source_title FROM chunk_records").fetchall()
-            vocab = set()
-            for r in title_rows:
-                t = r["source_title"] or ""
-                for tok in re.findall(r"[a-z0-9]+", t.lower()):
-                    if len(tok) >= 3 and tok not in STOPWORDS:
-                        vocab.add(_singularize(tok))
+    with _vocab_cache_lock:
+        if _vocab_cache is not None:
+            return _vocab_cache
+    try:
+        with get_fts_connection() as conn:
+            title_rows = conn.execute("SELECT DISTINCT source_title FROM chunk_records").fetchall()
+        vocab = set()
+        for r in title_rows:
+            t = r["source_title"] or ""
+            for tok in re.findall(r"[a-z0-9]+", t.lower()):
+                if len(tok) >= 3 and tok not in STOPWORDS:
+                    vocab.add(_singularize(tok))
+    except Exception:
+        vocab = set()
+    with _vocab_cache_lock:
+        if _vocab_cache is None:
             _vocab_cache = vocab
-        except Exception:
-            _vocab_cache = set()
-    return _vocab_cache
+        return _vocab_cache
 
 
 def invalidate_vocab_cache() -> None:
     """Invalidate cached vocabulary whenever memories are added, updated, or wiped."""
     global _vocab_cache
-    _vocab_cache = None
+    with _vocab_cache_lock:
+        _vocab_cache = None
 
 
 def expand_query_typos(query: str) -> tuple[str, list[str]]:
@@ -840,17 +868,38 @@ def _query_topics(query: str) -> list[dict[str, Any]]:
 
 
 
+_fts_initialized_paths: set[Path] = set()
+_fts_init_lock = threading.Lock()
+
+
 def get_fts_db_path() -> Path:
     config.CHROMA_PATH.mkdir(parents=True, exist_ok=True)
     return config.CHROMA_PATH / "lexical_fts.sqlite3"
 
 
-def get_fts_connection() -> sqlite3.Connection:
-    db_path = get_fts_db_path()
-    conn = sqlite3.connect(str(db_path))
+@contextlib.contextmanager
+def get_fts_connection():
+    """Yield an initialized SQLite connection that commits/rolls back and always closes."""
+    db_path = get_fts_db_path().resolve()
+    existed = db_path.exists()
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
-    _init_fts_schema(conn)
-    return conn
+    try:
+        try:
+            conn.execute("PRAGMA busy_timeout=30000;")
+        except Exception:
+            pass
+        with _fts_init_lock:
+            if not existed or db_path not in _fts_initialized_paths:
+                _init_fts_schema(conn)
+                _fts_initialized_paths.add(db_path)
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def _init_fts_schema(conn: sqlite3.Connection) -> None:

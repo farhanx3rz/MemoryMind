@@ -15,9 +15,9 @@ import re
 import time
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Security, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Security, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import APIKeyHeader
 from contextlib import asynccontextmanager
 from pydantic import BaseModel, Field, field_validator
@@ -33,13 +33,13 @@ logger = logging.getLogger("memorymind")
 async def lifespan(app: FastAPI):
     # Pre-warm ML models during server startup so incoming user requests never pay cold-load penalty
     try:
-        pipeline.get_topic_classifier()._load()
+        await asyncio.to_thread(pipeline.get_topic_classifier()._load)
         logger.info("Topic classifier preloaded successfully.")
     except Exception as exc:
         logger.warning("Topic classifier preloading skipped or failed: %s", exc)
 
     try:
-        memory_store.get_embedding_model()
+        await asyncio.to_thread(memory_store.get_embedding_model)
         logger.info("Embedding model preloaded successfully.")
     except Exception as exc:
         logger.warning("Embedding model preloading failed: %s", exc)
@@ -96,8 +96,39 @@ def get_cors_origin_regex() -> str:
     return rf"^{dev_pattern}$"
 
 
+def _extract_hostname(host_header: str) -> str:
+    """Extract normalized hostname from a Host header (handles IPv6 brackets and ports)."""
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    if ":" in raw:
+        return raw.split(":", 1)[0]
+    return raw
+
+
+@app.middleware("http")
+async def enforce_local_host_and_origin(request: Request, call_next):
+    """Block DNS rebinding via untrusted Host headers and cross-site simple POST CSRF."""
+    host_header = request.headers.get("host", "")
+    hostname = _extract_hostname(host_header)
+    allowed_hosts = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver", config.BACKEND_HOST.lower()}
+    if hostname and hostname not in allowed_hosts:
+        return JSONResponse(status_code=403, content={"detail": "Forbidden: untrusted Host header."})
+
+    origin = request.headers.get("origin")
+    if origin and request.method != "OPTIONS" and request.url.path != "/health":
+        if not re.fullmatch(get_cors_origin_regex(), origin.strip()):
+            return JSONResponse(status_code=403, content={"detail": "Forbidden: untrusted Origin header."})
+
+    return await call_next(request)
+
+
 # The Chrome extension runs on a chrome-extension:// origin and local web
 # tooling is served from http://127.0.0.1:8000 or localhost.
+# Added after enforce_local_host_and_origin so CORSMiddleware wraps as the outer layer.
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=get_cors_origin_regex(),
@@ -400,13 +431,16 @@ def configure_provider(request: ProviderConfigureRequest) -> dict:
         if not success:
             raise HTTPException(status_code=400, detail=f"Activation test failed: {message}")
 
-    config.save_provider_config(
-        provider=p,
-        api_key=request.api_key,
-        model=request.model,
-        base_url=request.base_url,
-        set_active=True,
-    )
+    try:
+        config.save_provider_config(
+            provider=p,
+            api_key=request.api_key,
+            model=request.model,
+            base_url=request.base_url,
+            set_active=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     llm.reset_clients()
     logger.info("Provider '%s' successfully configured and activated.", p)
 
@@ -436,7 +470,10 @@ def activate_provider(request: ActivationRequest) -> dict:
 
     target_provider = (request.provider or config.LLM_PROVIDER or "grok").strip().lower()
 
-    config.save_provider_config(target_provider, api_key=cleaned_key, set_active=True)
+    try:
+        config.save_provider_config(target_provider, api_key=cleaned_key, set_active=True)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     llm.reset_clients()
     logger.info("Provider '%s' successfully activated with new API key.", target_provider)
 
@@ -628,7 +665,17 @@ async def create_pdf_memory(
         raise HTTPException(status_code=422, detail="No readable text found in PDF.")
 
     doc_title = (source_title or filename).strip()
-    url_val = (source_url or "").strip()
+    raw_url_val = (source_url or "").strip()
+    is_local_file = raw_url_val.lower().startswith("file://")
+    if is_local_file:
+        url_val = ""
+    elif raw_url_val:
+        try:
+            url_val = validate_source_url(raw_url_val, allow_none=True) or ""
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    else:
+        url_val = ""
 
     document = from_extracted_text(
         url=url_val,
@@ -638,6 +685,8 @@ async def create_pdf_memory(
     document.metadata["source_type"] = "pdf"
     document.metadata["filename"] = filename
     document.metadata["page_count"] = extracted_pdf.page_count
+    if is_local_file:
+        document.metadata["is_local_file"] = True
 
     ingested_doc, memory_id = await asyncio.to_thread(pipeline.ingest_document, document)
     return {
@@ -861,9 +910,25 @@ def ask_stream(request: AskRequest):
 
     def event_stream():
         full_text = []
-        for token in llm.stream_answer_tokens(request.question, matches):
-            full_text.append(token)
-            yield json.dumps({"type": "token", "token": token}) + "\n"
+        try:
+            for token in llm.stream_answer_tokens(request.question, matches):
+                full_text.append(token)
+                yield json.dumps({"type": "token", "token": token}) + "\n"
+        except Exception as error:
+            if isinstance(error, TimeoutError) or "timeout" in str(error).lower():
+                logger.warning("Streaming LLM request timed out: %s", error)
+                msg = "The request to the language model timed out. Try again later."
+            elif llm.is_quota_error(error):
+                logger.warning("Streaming LLM quota exhausted: %s", type(error).__name__)
+                msg = (
+                    "The configured LLM provider has rejected the request due to "
+                    "quota or rate limits. Check your provider account and limits."
+                )
+            else:
+                logger.exception("Streaming LLM call failed")
+                msg = "The language model could not be reached. See server logs."
+            yield json.dumps({"type": "error", "error": msg}) + "\n"
+            return
 
         complete_answer = "".join(full_text)
         cleaned_answer, cited_indices = llm.sanitize_citations(complete_answer, len(source_rows))

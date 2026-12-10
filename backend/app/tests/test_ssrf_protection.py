@@ -127,13 +127,22 @@ class SSRFProtectionTests(unittest.TestCase):
             "http://auth.corp/login",
             "http://router.home/",
             "http://host.arpa/",
-            "http://internal.biz/",
         ]
         for url in internal_domains:
             with self.subTest(url=url):
                 safe, reason = is_safe_url(url)
                 self.assertFalse(safe)
                 self.assertIn("blocked", reason.lower())
+
+    def test_permits_public_biz_domain(self):
+        """Public .biz gTLD domains resolving to public IPs must not be blocked."""
+        with patch("socket.getaddrinfo") as mock_gai:
+            mock_gai.return_value = [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+            ]
+            safe, reason = is_safe_url("https://example.biz/article")
+            self.assertTrue(safe)
+            self.assertEqual(reason, "")
 
     def test_blocks_dns_resolving_to_private_ip(self):
         """Hostname resolving to 127.0.0.1 or 10.x must be blocked during DNS check."""
@@ -155,6 +164,26 @@ class SSRFProtectionTests(unittest.TestCase):
             self.assertEqual(reason, "")
 
 
+def _make_stream_cm(mock_resp):
+    """Wrap a mock response in an async context manager for client.stream(...)."""
+    cm = AsyncMock()
+    cm.__aenter__.return_value = mock_resp
+    cm.__aexit__.return_value = False
+    return cm
+
+
+async def _empty_aiter_bytes(chunk_size: int = 65536):
+    if False:
+        yield b""
+
+
+def _aiter_from_chunks(*chunks: bytes):
+    async def _gen(chunk_size: int = 65536):
+        for c in chunks:
+            yield c
+    return _gen
+
+
 class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
     async def test_redirect_to_private_ip_is_blocked_per_hop(self):
         """When an initial safe URL redirects to a private IP, it must be blocked before connecting."""
@@ -163,14 +192,13 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
         mock_resp_1.headers = {"location": "http://127.0.0.1/admin"}
 
         with patch("app.source_collector.is_safe_url") as mock_is_safe:
-            # First call for initial URL is safe; second call for redirect target is unsafe
             mock_is_safe.side_effect = [
                 (True, ""),
                 (False, "Loopback address blocked: 127.0.0.1"),
             ]
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp_1
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp_1)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/start")
@@ -190,8 +218,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
                 (False, "Cloud metadata address blocked: 169.254.169.254"),
             ]
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/redirect")
@@ -206,8 +234,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("app.source_collector.is_safe_url", return_value=(True, "")):
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.side_effect = lambda *a, **kw: _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/loop")
@@ -219,7 +247,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.history = []
-        mock_resp.text = "<html><body>Some content</body></html>"
+        mock_resp.headers = {}
+        mock_resp.aiter_bytes = _aiter_from_chunks(b"<html><body>Some content</body></html>")
 
         # Simulate socket connected to loopback
         mock_socket = MagicMock()
@@ -228,8 +257,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("app.source_collector.is_safe_url", return_value=(True, "")):
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/legit")
@@ -241,7 +270,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.history = []
-        mock_resp.text = "<html><body>Some content</body></html>"
+        mock_resp.headers = {}
+        mock_resp.aiter_bytes = _aiter_from_chunks(b"<html><body>Some content</body></html>")
 
         # Socket throws an OSError or disconnected error on getpeername
         mock_socket = MagicMock()
@@ -250,8 +280,8 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
 
         with patch("app.source_collector.is_safe_url", return_value=(True, "")):
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/check")
@@ -264,35 +294,71 @@ class SSRFRedirectValidationTests(unittest.IsolatedAsyncioTestCase):
         mock_resp.status_code = 200
         mock_resp.headers = {"content-length": "25000000"}  # 25 MB
         mock_resp.history = []
-        mock_resp.text = "Large content..."
+        mock_resp.raw_socket = None
+        mock_resp.extensions = {}
 
         with patch("app.source_collector.is_safe_url", return_value=(True, "")):
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/huge")
                 self.assertEqual(text, "")
                 self.assertIn("Response size exceeds limit", error)
 
-    async def test_oversized_response_body_blocked(self):
-        """Responses with actual content exceeding limit are blocked."""
+    async def test_oversized_response_body_blocked_during_streaming(self):
+        """Chunked responses without Content-Length exceeding limit are aborted during streaming."""
         mock_resp = MagicMock()
         mock_resp.status_code = 200
         mock_resp.headers = {}
-        mock_resp.content = b"X" * (12 * 1024 * 1024)  # 12 MB
         mock_resp.history = []
+        mock_resp.raw_socket = None
+        mock_resp.extensions = {}
+        mock_resp.aiter_bytes = _aiter_from_chunks(b"X" * (6 * 1024 * 1024), b"Y" * (6 * 1024 * 1024))
 
         with patch("app.source_collector.is_safe_url", return_value=(True, "")):
             with patch("httpx.AsyncClient") as mock_client_cls:
-                mock_client = AsyncMock()
-                mock_client.get.return_value = mock_resp
+                mock_client = MagicMock()
+                mock_client.stream.return_value = _make_stream_cm(mock_resp)
                 mock_client_cls.return_value.__aenter__.return_value = mock_client
 
                 title, text, error = await fetch_webpage("https://example.com/oversized")
                 self.assertEqual(text, "")
                 self.assertIn("Response size exceeds limit", error)
+
+    async def test_connect_time_backend_blocks_dns_rebinding_and_pins_ip(self):
+        """_SSRFProtectedNetworkBackend blocks rebinding to private IP and pins validated IP on connect."""
+        import asyncio
+        import httpcore
+        from app.source_collector import SSRFBlockedError, _SSRFProtectedNetworkBackend
+
+        backend = _SSRFProtectedNetworkBackend()
+
+        # 1. Rebound hostname resolving to 127.0.0.1 is blocked BEFORE connect_tcp
+        loop = asyncio.get_running_loop()
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
+        ])):
+            with patch.object(httpcore.AnyIOBackend, "connect_tcp", new=AsyncMock()) as super_connect:
+                with self.assertRaises(SSRFBlockedError):
+                    await backend.connect_tcp("rebind.example.com", 443)
+                super_connect.assert_not_called()
+
+        # 2. Public IP resolves cleanly and super().connect_tcp receives the pinned IP
+        mock_stream = AsyncMock()
+        mock_sock = MagicMock()
+        mock_sock.getpeername.return_value = ("93.184.216.34", 443)
+        mock_stream.get_extra_info = MagicMock(return_value=mock_sock)
+
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))
+        ])):
+            with patch.object(httpcore.AnyIOBackend, "connect_tcp", new=AsyncMock(return_value=mock_stream)) as super_connect:
+                stream = await backend.connect_tcp("example.com", 443)
+                self.assertIs(stream, mock_stream)
+                super_connect.assert_awaited_once()
+                self.assertEqual(super_connect.call_args[0][0], "93.184.216.34")
 
 
 if __name__ == "__main__":

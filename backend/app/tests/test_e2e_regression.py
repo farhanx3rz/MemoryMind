@@ -52,10 +52,13 @@ class E2ERegressionTests(unittest.TestCase):
 
     def setUp(self):
         self._orig_token = config.API_AUTH_TOKEN
+        self._orig_provider = config.LLM_PROVIDER
         config.API_AUTH_TOKEN = ""
+        config.LLM_PROVIDER = "none"
 
     def tearDown(self):
         config.API_AUTH_TOKEN = self._orig_token
+        config.LLM_PROVIDER = self._orig_provider
 
     def test_remember_selected_text_and_tag_retrieval(self):
         """End-to-end test: remember selected text -> check tags by doc id -> check tags by url."""

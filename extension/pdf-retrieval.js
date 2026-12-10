@@ -104,99 +104,112 @@ export class PDFRetrievalService {
       throw new Error('Active tab is not a PDF');
     }
     
-    // Handle file URLs
-    if (this.isFileUrl(url)) {
-      const allowed = await this.hasFileAccess();
-      if (!allowed) {
-        throw new Error('FILE_ACCESS_REQUIRED');
-      }
-      
+    // Handle Chrome's built-in or extension PDF viewer URLs first
+    if (url.startsWith('chrome-extension://')) {
+      let actualUrl = url;
       try {
-        let arrayBuffer = null;
-
-        // 1. Try standard fetch
-        try {
-          const response = await fetch(url);
-          if (response.ok || response.status === 0) {
-            arrayBuffer = await response.arrayBuffer();
-          }
-        } catch (fetchErr) {
-          // fetch can fail on file:// in some Chrome environments; fall back to XHR below
-        }
-
-        // 2. Fall back to XMLHttpRequest if fetch didn't return a buffer
-        if (!arrayBuffer || arrayBuffer.byteLength === 0) {
-          arrayBuffer = await new Promise((resolve, reject) => {
-            try {
-              const xhr = new XMLHttpRequest();
-              xhr.open('GET', url, true);
-              xhr.responseType = 'arraybuffer';
-              xhr.onload = () => {
-                if (xhr.response && xhr.response.byteLength > 0) {
-                  resolve(xhr.response);
-                } else {
-                  reject(new Error('Empty file content'));
-                }
-              };
-              xhr.onerror = () => reject(new Error('Failed to fetch file'));
-              xhr.send();
-            } catch (xhrErr) {
-              reject(xhrErr);
-            }
-          });
-        }
-
-        if (!arrayBuffer || arrayBuffer.byteLength === 0) {
-          throw new Error('Could not read PDF file content');
-        }
-
-        if (arrayBuffer.byteLength > this.maxSize) {
-          throw new Error(`File too large (max ${Math.round(this.maxSize/1024/1024)}MB)`);
-        }
-        return {
-          bytes: arrayBuffer,
-          filename: this.getFilenameFromUrl(url),
-          url: url,
-          type: 'local'
-        };
-      } catch (err) {
-        throw new Error(`Cannot access local PDF. Enable "Allow access to file URLs" in extension settings or upload the file manually. Error: ${err.message}`);
-      }
-    }
-    
-    // Handle HTTP/HTTPS PDFs (including Chrome PDF viewer)
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      // Check if it's Chrome's PDF viewer
-      if (url.includes('chrome-extension://') || url.includes('extension/pdf')) {
-        // Try to get the actual PDF URL
-        // For Chrome's PDF viewer, we need to extract the original URL
-        try {
+        const parsed = new URL(url);
+        const paramUrl = parsed.searchParams.get('file') || parsed.searchParams.get('src');
+        if (paramUrl) {
+          actualUrl = paramUrl;
+        } else {
           const results = await chrome.scripting.executeScript({
             target: { tabId: tab.id },
             func: () => {
-              // Try to find the PDF URL in the viewer
               const embed = document.querySelector('embed[type="application/pdf"]');
               if (embed && embed.src) return embed.src;
               const iframe = document.querySelector('iframe[src*=".pdf"]');
               if (iframe && iframe.src) return iframe.src;
-              // Check if URL contains the PDF
               const params = new URLSearchParams(location.search);
               if (params.get('file')) return params.get('file');
               return location.href;
             }
           });
-          
-          const actualUrl = results?.[0]?.result || url;
-          return await this.fetchPdf(actualUrl);
-        } catch (err) {
-          return await this.fetchPdf(url);
+          actualUrl = results?.[0]?.result || url;
         }
+      } catch {
+        // Keep original URL if extraction fails
       }
-      
+
+      if (this.isFileUrl(actualUrl)) {
+        return await this.retrieveLocalPdf(actualUrl);
+      }
+      if (actualUrl.startsWith('http://') || actualUrl.startsWith('https://')) {
+        return await this.fetchPdf(actualUrl);
+      }
+      throw new Error('Unsupported URL scheme');
+    }
+
+    // Handle file URLs
+    if (this.isFileUrl(url)) {
+      return await this.retrieveLocalPdf(url);
+    }
+
+    // Handle HTTP/HTTPS PDFs
+    if (url.startsWith('http://') || url.startsWith('https://')) {
       return await this.fetchPdf(url);
     }
-    
+
     throw new Error('Unsupported URL scheme');
+  }
+
+  async retrieveLocalPdf(url) {
+    const allowed = await this.hasFileAccess();
+    if (!allowed) {
+      throw new Error('FILE_ACCESS_REQUIRED');
+    }
+
+    try {
+      let arrayBuffer = null;
+
+      // 1. Try standard fetch
+      try {
+        const response = await fetch(url);
+        if (response.ok || response.status === 0) {
+          arrayBuffer = await response.arrayBuffer();
+        }
+      } catch (fetchErr) {
+        // fetch can fail on file:// in some Chrome environments; fall back to XHR below
+      }
+
+      // 2. Fall back to XMLHttpRequest if fetch didn't return a buffer
+      if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+        arrayBuffer = await new Promise((resolve, reject) => {
+          try {
+            const xhr = new XMLHttpRequest();
+            xhr.open('GET', url, true);
+            xhr.responseType = 'arraybuffer';
+            xhr.onload = () => {
+              if (xhr.response && xhr.response.byteLength > 0) {
+                resolve(xhr.response);
+              } else {
+                reject(new Error('Empty file content'));
+              }
+            };
+            xhr.onerror = () => reject(new Error('Failed to fetch file'));
+            xhr.send();
+          } catch (xhrErr) {
+            reject(xhrErr);
+          }
+        });
+      }
+
+      if (!arrayBuffer || arrayBuffer.byteLength === 0) {
+        throw new Error('Could not read PDF file content');
+      }
+
+      if (arrayBuffer.byteLength > this.maxSize) {
+        throw new Error(`File too large (max ${Math.round(this.maxSize/1024/1024)}MB)`);
+      }
+      return {
+        bytes: arrayBuffer,
+        filename: this.getFilenameFromUrl(url),
+        url: url,
+        type: 'local'
+      };
+    } catch (err) {
+      throw new Error(`Cannot access local PDF. Enable "Allow access to file URLs" in extension settings or upload the file manually. Error: ${err.message}`);
+    }
   }
   
   /**

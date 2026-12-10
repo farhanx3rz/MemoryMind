@@ -50,6 +50,8 @@ class ReleaseHygieneTests(unittest.TestCase):
     def test_should_exclude_logs_and_editor_artifacts(self):
         self.assertTrue(should_exclude("server.log"))
         self.assertTrue(should_exclude("backend/app.log"))
+        self.assertTrue(should_exclude(".venv/Lib/site-packages/foo.py"))
+        self.assertTrue(should_exclude("venv/Scripts/python.exe"))
         self.assertTrue(should_exclude(".vscode/settings.json"))
         self.assertTrue(should_exclude(".idea/workspace.xml"))
 

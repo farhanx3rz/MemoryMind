@@ -540,6 +540,10 @@ def _get_grok_client():
     global _grok_client
     if not config.XAI_API_KEY:
         raise RuntimeError("XAI_API_KEY is not set. Please activate an API key.")
+    from .provider_security import validate_provider_url
+    is_valid, err = validate_provider_url("grok", config.XAI_BASE_URL)
+    if not is_valid:
+        raise RuntimeError(f"Grok base URL security rejection: {err}")
     if _grok_client is None:
         from openai import OpenAI
 
@@ -560,6 +564,10 @@ def _get_grok_synthesis_client():
     global _grok_synthesis_client
     if not config.XAI_API_KEY:
         raise RuntimeError("XAI_API_KEY is not set. Please activate an API key.")
+    from .provider_security import validate_provider_url
+    is_valid, err = validate_provider_url("grok", config.XAI_BASE_URL)
+    if not is_valid:
+        raise RuntimeError(f"Grok base URL security rejection: {err}")
     if _grok_synthesis_client is None:
         from openai import OpenAI
 
@@ -683,7 +691,7 @@ def _complete_openai(user_prompt: str, system_prompt: str) -> str:
         ],
         temperature=0.2,
     )
-    return response.choices[0].message.content.strip()
+    return (response.choices[0].message.content or "").strip()
 
 
 def _complete_anthropic(user_prompt: str, system_prompt: str) -> str:
@@ -703,8 +711,15 @@ def _complete_anthropic(user_prompt: str, system_prompt: str) -> str:
 
 
 def _complete_ollama(user_prompt: str, system_prompt: str) -> str:
+    from .provider_security import validate_provider_url
+
+    base_url = config.OLLAMA_BASE_URL.strip().rstrip("/")
+    is_valid, err = validate_provider_url("ollama", base_url)
+    if not is_valid:
+        raise RuntimeError(f"Ollama URL security rejection: {err}")
+
     response = httpx.post(
-        f"{config.OLLAMA_BASE_URL}/api/chat",
+        f"{base_url}/api/chat",
         json={
             "model": config.OLLAMA_MODEL,
             "stream": False,
@@ -714,9 +729,12 @@ def _complete_ollama(user_prompt: str, system_prompt: str) -> str:
             ],
         },
         timeout=120,
+        follow_redirects=False,
     )
+    if response.is_redirect:
+        raise RuntimeError("Ollama endpoint returned an unexpected redirect.")
     response.raise_for_status()
-    return response.json()["message"]["content"].strip()
+    return (response.json().get("message", {}).get("content") or "").strip()
 
 
 def _answer_with_gemini(question: str, memories: list[dict]) -> str:
@@ -725,6 +743,18 @@ def _answer_with_gemini(question: str, memories: list[dict]) -> str:
 
 def _answer_with_grok(question: str, memories: list[dict]) -> str:
     return _complete_grok(build_user_prompt(question, memories), SYSTEM_PROMPT)
+
+
+def _answer_with_openai(question: str, memories: list[dict]) -> str:
+    return _complete_openai(build_user_prompt(question, memories), SYSTEM_PROMPT)
+
+
+def _answer_with_anthropic(question: str, memories: list[dict]) -> str:
+    return _complete_anthropic(build_user_prompt(question, memories), SYSTEM_PROMPT)
+
+
+def _answer_with_ollama(question: str, memories: list[dict]) -> str:
+    return _complete_ollama(build_user_prompt(question, memories), SYSTEM_PROMPT)
 
 
 def _answer_without_llm(question: str, memories: list[dict]) -> str:

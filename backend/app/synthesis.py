@@ -71,12 +71,17 @@ def build_document_sections(extracted_pdfs: list) -> str:
     return "\n".join(sections)
 
 
-def synthesize_documents(extracted_pdfs: list, progress_callback=None) -> tuple[str, list[dict]]:
+def synthesize_documents(
+    extracted_pdfs: list,
+    progress_callback=None,
+    question: str = "",
+) -> tuple[str, list[dict]]:
     """Synthesize multiple PDF documents into a coherent summary.
 
     Args:
         extracted_pdfs: List of ExtractedPDF objects
         progress_callback: Optional callback for progress updates
+        question: Optional user topic or focus question
 
     Returns:
         (synthesis_text, citation_list) tuple
@@ -90,6 +95,8 @@ def synthesize_documents(extracted_pdfs: list, progress_callback=None) -> tuple[
         return "No documents available for synthesis.", []
 
     user_prompt = SYNTHESIS_USER_PROMPT_TEMPLATE.format(document_sections=document_sections)
+    if question and question.strip():
+        user_prompt = f"Focus Question / Topic: {question.strip()}\n\n{user_prompt}"
 
     if progress_callback:
         progress_callback("Synthesizing findings across documents...")
@@ -226,8 +233,10 @@ def extract_citations(text: str, extracted_pdfs: list) -> list[dict]:
                     break
 
             citations.append({
+                "type": "pdf",
                 "filename": filename,
                 "page": page_num,
+                "title": filename,
                 "preview": page_text,
             })
 

@@ -81,16 +81,18 @@ async def read_and_validate_pdf_upload(
             )
         chunks.append(chunk)
 
-        # Perform streaming PDF signature check on the first chunk(s) so we
-        # never buffer a large non-PDF payload before rejecting it.
+        # Perform streaming PDF signature check once we have up to 1024 bytes (or
+        # if the first chunk is already >= 5 bytes and lacks %PDF-, wait until 1024
+        # bytes or EOF so tiny 1-4 byte stream chunks never false-fail).
         if not header_checked:
-            head = b"".join(chunks)[:1024]
-            if b"%PDF-" not in head:
+            head = b"".join(chunks)
+            if b"%PDF-" in head[:1024]:
+                header_checked = True
+            elif len(head) >= 1024:
                 raise HTTPException(
                     status_code=422,
                     detail=f"Invalid file: '{filename}' is not a valid PDF document (missing %PDF- header)."
                 )
-            header_checked = True
 
     data = b"".join(chunks)
     if len(data) == 0:
@@ -103,7 +105,7 @@ async def read_and_validate_pdf_upload(
     if b"%PDF-" not in data[:1024]:
         raise HTTPException(
             status_code=422,
-            detail=f"Invalid file: '{filename}' is not a valid PDF document."
+            detail=f"Invalid file: '{filename}' is not a valid PDF document (missing %PDF- header)."
         )
 
     return data

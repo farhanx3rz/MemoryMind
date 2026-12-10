@@ -8,6 +8,7 @@ import logging
 import re
 from datetime import datetime
 from typing import Any
+from xml.sax.saxutils import escape as xml_escape
 
 logger = logging.getLogger("memorymind.pdf_generator")
 
@@ -146,11 +147,17 @@ def generate_pdf_report(
         spaceAfter=8,
     )
 
+    def _safe_paragraph(markup: str, style, raw_fallback: str = ""):
+        try:
+            return Paragraph(markup, style)
+        except Exception:
+            return Paragraph(xml_escape(raw_fallback or markup), style)
+
     story = []
 
     # --- Professional Cover/Header ---
     story.append(Spacer(1, 0.4*inch))
-    story.append(Paragraph(title, title_style))
+    story.append(_safe_paragraph(xml_escape(title), title_style, title))
     
     generation_time = datetime.now().strftime("%B %d, %Y")
     story.append(Paragraph(f"Generated {generation_time}", subtitle_style))
@@ -165,18 +172,18 @@ def generate_pdf_report(
     if sources:
         for src in sources:
             if src.metadata.success:
-                if src.metadata.source_type.value == "pdf":
-                    source_names.append(f"• {src.metadata.filename} ({src.metadata.page_count} pages)")
+                if src.metadata.source_type.value in ("pdf", "uploaded_pdf"):
+                    source_names.append(f"• {xml_escape(src.metadata.filename)} ({src.metadata.page_count} pages)")
                 else:
-                    source_names.append(f"• {src.metadata.title}")
+                    source_names.append(f"• {xml_escape(src.metadata.title)}")
     elif extracted_pdfs:
         for pdf in extracted_pdfs:
             if pdf.success:
-                source_names.append(f"• {pdf.filename} ({pdf.page_count} pages)")
+                source_names.append(f"• {xml_escape(pdf.filename)} ({pdf.page_count} pages)")
     
     if source_names:
         for source_name in source_names:
-            story.append(Paragraph(source_name, source_list_style))
+            story.append(_safe_paragraph(source_name, source_list_style, source_name))
     else:
         story.append(Paragraph("No source metadata available", source_list_style))
     
@@ -205,11 +212,11 @@ def generate_pdf_report(
     for i, section in enumerate(sections):
         if section['type'] == 'heading1':
             # Keep heading with next paragraph
-            heading = Paragraph(section['content'], heading1_style)
+            heading = _safe_paragraph(xml_escape(section['content']), heading1_style, section['content'])
             story.append(heading)
             
         elif section['type'] == 'heading2':
-            heading = Paragraph(section['content'], heading2_style)
+            heading = _safe_paragraph(xml_escape(section['content']), heading2_style, section['content'])
             story.append(heading)
             
         elif section['type'] == 'paragraph':
@@ -218,15 +225,15 @@ def generate_pdf_report(
             # Detect SQL/code blocks (lines starting with SELECT, INSERT, etc.)
             if re.match(r'^\s*(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP)\b', content, re.IGNORECASE):
                 formatted_text = format_code_for_pdf(content)
-                story.append(Paragraph(formatted_text, code_style))
+                story.append(_safe_paragraph(formatted_text, code_style, content))
             else:
                 formatted_text = format_citations_for_pdf(content)
-                para = Paragraph(formatted_text, body_style)
+                para = _safe_paragraph(formatted_text, body_style, content)
                 story.append(para)
                 
         elif section['type'] == 'list_item':
             formatted_text = format_citations_for_pdf(section['content'])
-            story.append(Paragraph(f"• {formatted_text}", body_style))
+            story.append(_safe_paragraph(f"• {formatted_text}", body_style, f"• {section['content']}"))
             
         elif section['type'] == 'spacer':
             # Controlled spacing, not excessive
@@ -248,7 +255,7 @@ def generate_pdf_report(
         # Deduplicate citations
         unique_citations = {}
         for cit in citations:
-            cit_type = cit.get('type', 'webpage')
+            cit_type = cit.get('type') or ('pdf' if 'filename' in cit and 'page' in cit else 'webpage')
             
             if cit_type == 'pdf' and 'filename' in cit and 'page' in cit:
                 key = f"pdf:{cit['filename']}:{cit['page']}"
@@ -258,7 +265,7 @@ def generate_pdf_report(
                 continue
             
             if key not in unique_citations:
-                unique_citations[key] = cit
+                unique_citations[key] = {**cit, 'type': cit_type}
         
         # Sort: PDFs first (by filename, then page), then webpages (by title)
         def citation_sort_key(cit):
@@ -275,17 +282,17 @@ def generate_pdf_report(
             cit_type = cit.get('type', 'webpage')
             
             if cit_type == 'pdf':
-                filename = cit.get('filename', 'Unknown')
-                page = cit.get('page', 0)
+                filename = xml_escape(str(cit.get('filename', 'Unknown')))
+                page = xml_escape(str(cit.get('page', 0)))
                 ref_text = f"[{idx}] <b>{filename}</b>, page {page}"
             else:
-                title = cit.get('title', 'Unknown Source')
-                url = cit.get('url', '')
-                ref_text = f"[{idx}] <b>{title}</b>"
-                if url:
-                    ref_text += f"<br/>&nbsp;&nbsp;&nbsp;&nbsp;<font size=8>{url}</font>"
+                raw_title = str(cit.get('title', 'Unknown Source'))
+                raw_url = str(cit.get('url', ''))
+                ref_text = f"[{idx}] <b>{xml_escape(raw_title)}</b>"
+                if raw_url:
+                    ref_text += f"<br/>&nbsp;&nbsp;&nbsp;&nbsp;<font size=8>{xml_escape(raw_url)}</font>"
             
-            story.append(Paragraph(ref_text, citation_ref_style))
+            story.append(_safe_paragraph(ref_text, citation_ref_style, ref_text))
 
     # --- Metadata (only if extracted_pdfs exist) ---
     if extracted_pdfs:

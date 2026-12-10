@@ -150,10 +150,13 @@ class PDFUploadEndpointTests(unittest.TestCase):
 
     def setUp(self):
         self._orig_token = config.API_AUTH_TOKEN
+        self._orig_provider = config.LLM_PROVIDER
         config.API_AUTH_TOKEN = ""  # Local unauthenticated access for testing endpoint validation
+        config.LLM_PROVIDER = "none"
 
     def tearDown(self):
         config.API_AUTH_TOKEN = self._orig_token
+        config.LLM_PROVIDER = self._orig_provider
 
     def test_memory_pdf_rejects_non_pdf_file(self):
         """POST /memory/pdf rejects non-PDF file upload with 422."""
