@@ -49,6 +49,7 @@ class TopicClassifier:
 
         self.threshold = threshold
         self.labels: list[str] = list(config.LABELS)
+        self.per_class_thresholds: dict[str, float] = {}
         self._sync_metadata(threshold)
 
         self._tokenizer = None
@@ -61,20 +62,30 @@ class TopicClassifier:
         saved_config = self.model_dir / "recall_classifier_config.json"
         saved_threshold = None
         saved_labels = None
+        saved_per_class = None
         if saved_config.exists():
             try:
                 meta = json.loads(saved_config.read_text(encoding="utf-8"))
                 saved_threshold = float(meta.get("threshold"))
                 saved_labels = meta.get("labels")
+                raw_per_class = meta.get("per_class_thresholds")
+                if isinstance(raw_per_class, dict):
+                    saved_per_class = {
+                        str(k): float(v)
+                        for k, v in raw_per_class.items()
+                        if isinstance(v, (int, float))
+                    }
             except (OSError, TypeError, ValueError, json.JSONDecodeError):
                 saved_threshold = None
                 saved_labels = None
+                saved_per_class = None
 
         self.threshold = (
             saved_threshold if (fallback_threshold == config.THRESHOLD and saved_threshold is not None)
             else fallback_threshold
         )
         self.labels = saved_labels if isinstance(saved_labels, list) and saved_labels else list(config.LABELS)
+        self.per_class_thresholds = saved_per_class or {}
 
     @property
     def available(self) -> bool:
@@ -192,7 +203,7 @@ class TopicClassifier:
         self._tokenizer = None
         self._load()
 
-    def predict_chunks(self, chunks: list[str]) -> list[list[float]]:
+    def predict_chunks(self, chunks: list[str], batch_size: int = 32) -> list[list[float]]:
         """Predict probabilities for already-created webpage chunks."""
         cleaned = [item.strip() for item in chunks if item and item.strip()]
         if not cleaned:
@@ -200,18 +211,23 @@ class TopicClassifier:
 
         self._load()
         torch = self._torch
-        encoded = self._tokenizer(
-            cleaned,
-            truncation=True,
-            max_length=config.MAX_LENGTH,
-            padding=True,
-            return_tensors="pt",
-        )
-        encoded = {key: value.to(self._device) for key, value in encoded.items()}
+        all_probs: list[list[float]] = []
+        step = max(1, batch_size)
         with torch.inference_mode():
-            logits = self._model(**encoded).logits
-            probs = torch.sigmoid(logits).cpu().tolist()
-            return probs
+            for i in range(0, len(cleaned), step):
+                batch = cleaned[i : i + step]
+                encoded = self._tokenizer(
+                    batch,
+                    truncation=True,
+                    max_length=config.MAX_LENGTH,
+                    padding=True,
+                    return_tensors="pt",
+                )
+                encoded = {key: value.to(self._device) for key, value in encoded.items()}
+                logits = self._model(**encoded).logits
+                probs = torch.sigmoid(logits).cpu().tolist()
+                all_probs.extend(probs)
+        return all_probs
 
     def predict(self, text: str) -> list[dict[str, float | str]]:
         """Predict topic probabilities for one model-context-sized text."""
@@ -265,11 +281,24 @@ class TopicClassifier:
             )[: max(1, config.TOP_K_CHUNKS)]
             scores.append(sum(label_scores) / len(label_scores) if label_scores else 0.0)
 
+        use_per_class = (
+            bool(self.per_class_thresholds)
+            and self.threshold == self._sync_saved_threshold()
+        )
         return [
             {"label": label, "score": round(score, 4)}
             for label, score in zip(self.labels, scores)
-            if score >= self.threshold
+            if score >= (self.per_class_thresholds.get(label, self.threshold) if use_per_class else self.threshold)
         ]
+
+    def _sync_saved_threshold(self) -> float:
+        saved_config = self.model_dir / "recall_classifier_config.json"
+        if saved_config.exists():
+            try:
+                return float(json.loads(saved_config.read_text(encoding="utf-8")).get("threshold", self.threshold))
+            except Exception:
+                pass
+        return self.threshold
 
     def predict_tags(self, article_text: str) -> list[dict[str, float | str]]:
         """Return only selected article-level topic tags."""

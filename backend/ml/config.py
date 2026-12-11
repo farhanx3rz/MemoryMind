@@ -1,6 +1,7 @@
 """Central configuration for the RECALL topic classifier."""
-from pathlib import Path
+import json
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
@@ -52,7 +53,7 @@ def resolve_model_dir(explicit_path: Path | str | None = None) -> Path:
 
 MODEL_DIR = resolve_model_dir()
 
-LABELS = [
+DEFAULT_LABELS = [
     "Artificial Intelligence",
     "Machine Learning",
     "Deep Learning",
@@ -71,6 +72,33 @@ LABELS = [
     "Other",
     "History",
 ]
+
+LABELS_FILE = DATA_DIR / "taxonomy_labels.json"
+
+
+def _load_labels() -> list[str]:
+    """Load configured taxonomy labels, preserving DEFAULT_LABELS in order."""
+    if LABELS_FILE.exists():
+        try:
+            loaded = json.loads(LABELS_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, list) and loaded:
+                seen: set[str] = set()
+                merged: list[str] = []
+                for item in list(DEFAULT_LABELS) + [str(x).strip() for x in loaded if isinstance(x, str)]:
+                    if not item:
+                        continue
+                    key = item.casefold()
+                    if key not in seen:
+                        seen.add(key)
+                        merged.append(item)
+                if merged:
+                    return merged
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
+    return list(DEFAULT_LABELS)
+
+
+LABELS = _load_labels()
 
 MODEL_NAME = os.getenv("RECALL_CLASSIFIER_MODEL", "distilbert-base-uncased")
 LEARNING_RATE = float(os.getenv("RECALL_CLASSIFIER_LR", "2e-5"))

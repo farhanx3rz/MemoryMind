@@ -77,7 +77,12 @@ def evaluate_model(
     ])
 
     threshold = float(classifier.threshold)
-    y_pred = (probs >= threshold).astype(int)
+    per_class_thr = getattr(classifier, "per_class_thresholds", {}) or {}
+    if per_class_thr:
+        col_thresholds = np.array([float(per_class_thr.get(lab, threshold)) for lab in labels_order])
+        y_pred = (probs >= col_thresholds).astype(int)
+    else:
+        y_pred = (probs >= threshold).astype(int)
 
     # Aggregate metrics
     micro_f1 = float(f1_score(y_true, y_pred, average="micro", zero_division=0))
@@ -195,14 +200,42 @@ def main() -> None:
     print("-" * 60)
     print(f"{'Class':<26} {'F1':<8} {'Precision':<11} {'Recall':<8} {'Support':<8}")
     print("-" * 60)
-    for label, c_metrics in report["per_class_metrics"].items():
-        print(
-            f"{label:<26} "
-            f"{c_metrics['f1'] * 100:>5.1f}%  "
-            f"{c_metrics['precision'] * 100:>8.1f}%  "
-            f"{c_metrics['recall'] * 100:>6.1f}%  "
-            f"{c_metrics['support']:>7}"
-        )
+    per_class = report["per_class_metrics"]
+    if len(per_class) > 30:
+        default_set = set(config.DEFAULT_LABELS)
+        for label in config.DEFAULT_LABELS:
+            if label in per_class:
+                c_metrics = per_class[label]
+                print(
+                    f"{label:<26} "
+                    f"{c_metrics['f1'] * 100:>5.1f}%  "
+                    f"{c_metrics['precision'] * 100:>8.1f}%  "
+                    f"{c_metrics['recall'] * 100:>6.1f}%  "
+                    f"{c_metrics['support']:>7}"
+                )
+        nonzero_classes = sum(1 for m in per_class.values() if m["f1"] > 0)
+        new_classes = [(lbl, m) for lbl, m in per_class.items() if lbl not in default_set and m["support"] > 0]
+        top_new = sorted(new_classes, key=lambda x: (x[1]["f1"], x[1]["support"]), reverse=True)[:10]
+        print("-" * 60)
+        print(f"Classes with F1 > 0: {nonzero_classes} / {len(per_class)}")
+        print("Top 10 new classes by F1:")
+        for label, c_metrics in top_new:
+            print(
+                f"{label[:25]:<26} "
+                f"{c_metrics['f1'] * 100:>5.1f}%  "
+                f"{c_metrics['precision'] * 100:>8.1f}%  "
+                f"{c_metrics['recall'] * 100:>6.1f}%  "
+                f"{c_metrics['support']:>7}"
+            )
+    else:
+        for label, c_metrics in per_class.items():
+            print(
+                f"{label:<26} "
+                f"{c_metrics['f1'] * 100:>5.1f}%  "
+                f"{c_metrics['precision'] * 100:>8.1f}%  "
+                f"{c_metrics['recall'] * 100:>6.1f}%  "
+                f"{c_metrics['support']:>7}"
+            )
     print("=" * 60)
 
 

@@ -17,7 +17,7 @@
 | 1. Main Interface & QA | 2. AI Provider Settings | 3. Webpage Memory Saved |
 |:---:|:---:|:---:|
 | <img src="docs/screenshots/01-main-interface.png" alt="MemoryMind Main Interface and Question Answering Popup" width="280"> | <img src="docs/screenshots/02-ai-provider-settings.png" alt="MemoryMind AI Provider Configuration and Settings" width="280"> | <img src="docs/screenshots/03-webpage-saved.png" alt="MemoryMind Webpage Saved Confirmation with Topic Tags" width="280"> |
-| Ask questions grounded in saved memories with streaming answers and citations | Transactionally configure and test Grok, Gemini, OpenAI, Claude, or Ollama with masked keys | One-click webpage capture with automatic DistilBERT topic classification and dynamic tags |
+| Ask questions grounded in saved memories with streaming answers and citations | Transactionally configure and test Grok, Gemini, OpenAI, Claude, or Ollama with masked keys | One-click webpage capture with automatic MiniLM topic classification and dynamic tags |
 
 ---
 
@@ -51,7 +51,7 @@ python backend/run_server.py
 ```
 
 > **First-Launch Model Downloads:**
-> On initial startup, MemoryMind may download the Sentence Transformers embedding model (`all-MiniLM-L6-v2`, ~90 MB) and fetch the fine-tuned DistilBERT weights from Hugging Face Hub ([`farhanx3rz/memorymind-classifier`](https://huggingface.co/farhanx3rz/memorymind-classifier), ~268 MB) if they are not already cached locally. Download and initialization times vary depending on your network connection speed and hardware. Once downloaded, models are cached locally so subsequent launches avoid re-downloading.
+> On initial startup, MemoryMind may download the Sentence Transformers embedding model (`all-MiniLM-L6-v2`, ~90 MB) and fetch the fine-tuned 50-class topic classifier weights from Hugging Face Hub ([`farhanx3rz/memorymind-classifier`](https://huggingface.co/farhanx3rz/memorymind-classifier), ~91 MB) if they are not already cached locally. Download and initialization times vary depending on your network connection speed and hardware. Once downloaded, models are cached locally so subsequent launches avoid re-downloading.
 
 4. **Load the Chrome Extension:**
    - Open Google Chrome and navigate to `chrome://extensions/`.
@@ -73,10 +73,10 @@ Every day, software engineers, researchers, and students consume hundreds of tec
 
 **MemoryMind** solves this cognitive bottleneck:
 - **Instant Web Memory:** One click captures highlighted passages or entire articles with boilerplate navigation stripped.
-- **Hybrid Retrieval (Dense + Lexical + ML Taxonomy):** Merges ChromaDB semantic embeddings with SQLite FTS5 BM25 text search and DistilBERT topic tags, avoiding both vector drift and keyword brittleness.
+- **Hybrid Retrieval (Dense + Lexical + ML Taxonomy):** Merges ChromaDB semantic embeddings with SQLite FTS5 BM25 text search and fine-tuned transformer topic tags, avoiding both vector drift and keyword brittleness.
 - **Verifiable RAG Synthesis:** Streams natural language answers grounded strictly in your saved memories, complete with interactive clickable citation badges (`[1]`, `[2]`).
 - **Multi-Source Research Synthesizer:** Aggregates arbitrary combinations of live webpages, PDF files, and active tabs into unified research summaries with downloadable, formatted PDF reports.
-- **Hugging Face Hub Decoupling:** Uses a fine-tuned DistilBERT classifier hosted on Hugging Face that downloads and caches automatically on demand, eliminating 268 MB of binary weights from the Git repository.
+- **Hugging Face Hub Decoupling:** Uses a fine-tuned `all-MiniLM-L6-v2` 50-domain classifier hosted on Hugging Face that downloads and caches automatically on demand, eliminating ~91 MB of binary weights from the Git repository.
 
 ---
 
@@ -105,14 +105,14 @@ flowchart TD
         end
 
         subgraph MLSubsystem["Machine Learning Pipeline"]
-            Classifier["DistilBERT Topic Classifier (17 Taxonomy Domains)"]
+            Classifier["MiniLM Topic Classifier (50 Taxonomy Domains)"]
             Embedder["Sentence Transformers (all-MiniLM-L6-v2)"]
         end
 
         subgraph HybridSearch["Hybrid Retrieval Engine (memory_store.py)"]
             DenseScore["Dense Cosine Similarity (55%)"]
             LexScore["SQLite BM25 Keyword Search (20%)"]
-            TopicScore["DistilBERT Topic Match (10%)"]
+            TopicScore["Transformer Topic Match (10%)"]
             TagScore["Dynamic Concept Tag Match (15%)"]
             ScoreFusion["Score Fusion & Source-Level Grouping"]
             DenseScore --> ScoreFusion
@@ -192,14 +192,15 @@ flowchart TD
 - **ReportLab PDF Generation:** Asynchronous background worker compiles structured summaries into branded PDF reports complete with headers, executive summaries, key findings, and formal bibliographies.
 
 ### Fine-Tuned Transformer Topic Classifier
-- **17 Domain Taxonomy:** Fine-tuned `distilbert-base-uncased` across: *Artificial Intelligence, Machine Learning, Deep Learning, Large Language Models, RAG, Information Retrieval, Data Science, Programming, Web Development, Databases, Cloud Computing, Cybersecurity, Mathematics, Science, Business, History, Other*.
+- **50-Domain Taxonomy:** Fine-tuned `sentence-transformers/all-MiniLM-L6-v2` across 50 curated categories (configured in [`backend/ml/data/taxonomy_labels.json`](backend/ml/data/taxonomy_labels.json)), covering AI/ML/RAG, Software Engineering, Cloud/Cybersecurity, Core Sciences, Medicine, Economics/Finance, Law/Politics, Humanities, Arts, Sports, and more.
 - **Hugging Face Hub Integration:** Decoupled from Git. Model artifacts are downloaded from [farhanx3rz/memorymind-classifier](https://huggingface.co/farhanx3rz/memorymind-classifier) into local cache on demand.
-- **Evaluation on Held-Out Test Split (741 samples):**
-  - **Subset Accuracy (Exact Match):** 91.23%
-  - **Hamming Accuracy:** 99.31% (Hamming Loss: 0.69%)
-  - **Micro F1:** 95.29% | **Macro F1:** 94.92% | **Weighted F1:** 95.32%
-  - **Micro Precision:** 94.73% | **Micro Recall:** 95.86%
-  - **Data Leakage:** 0 overlap across train, validation, and test splits (verified leak-free)
+- **Evaluation on Held-Out Test Split (2,529 samples):**
+  - **Subset Accuracy (Exact Match):** 96.16%
+  - **Hamming Accuracy:** 99.88% (Hamming Loss: 0.0012)
+  - **Micro F1:** 96.98% | **Macro F1:** 96.34% | **Weighted F1:** 96.96%
+  - **Micro Precision:** 96.22% | **Micro Recall:** 97.75%
+  - **Warm CPU Inference Latency:** ~5.2 ms (single query) | ~297.7 ms (16-chunk article)
+  - **Data Leakage:** 0 overlap across train (11,805), validation (2,530), and test (2,529) splits (verified leak-free)
   - Detailed per-class metrics and confusion matrices are recorded in [`backend/ml/data/evaluation_report.json`](backend/ml/data/evaluation_report.json).
 
 ### First-Run Activation & Provider Management
@@ -251,7 +252,7 @@ MemoryMind/
 │   │   ├── classifier.py                  # TopicClassifier inference engine & chunk aggregator
 │   │   ├── hub.py                         # Hugging Face snapshot download & caching logic
 │   │   ├── config.py                      # Classifier hyperparameters & taxonomy labels
-│   │   ├── train.py                       # DistilBERT fine-tuning script
+│   │   ├── train.py                       # Transformer fine-tuning script (hybrid BCE + CE loss)
 │   │   ├── evaluate.py                    # Multi-label evaluation & metrics generator
 │   │   ├── dataset.py                     # Stratified disjoint group splitter (leak-free)
 │   │   ├── predict.py                     # Standalone CLI prediction utility
@@ -355,7 +356,7 @@ HF_TOKEN=
 python backend/run_server.py
 ```
 - The backend initializes at `http://127.0.0.1:8000`.
-- **Model Downloads & Caching:** If models are not present locally, MemoryMind downloads the Sentence Transformers embeddings and automatically fetches the fine-tuned DistilBERT weights into `backend/ml/models/recall-topic-classifier/`. Download times depend on network bandwidth. Subsequent launches load cached weights locally.
+- **Model Downloads & Caching:** If models are not present locally, MemoryMind downloads the Sentence Transformers embeddings and automatically fetches the fine-tuned topic classifier weights into `backend/ml/models/recall-topic-classifier/`. Download times depend on network bandwidth. Subsequent launches load cached weights locally.
 - Interactive Swagger API docs are available at `http://127.0.0.1:8000/docs`.
 
 ### Step 5: Install the Chrome Extension
@@ -374,7 +375,7 @@ The multi-label topic classifier is hosted separately on the Hugging Face Model 
 **Model Repository:** [`farhanx3rz/memorymind-classifier`](https://huggingface.co/farhanx3rz/memorymind-classifier)
 
 ### Why Decouple the Model?
-- **Lightweight Repository:** Standard Git repositories are designed for code, not multi-hundred megabyte binaries. Decoupling saves 268 MB of binary bloat.
+- **Lightweight Repository:** Standard Git repositories are designed for code, not large model binaries. Decoupling saves ~91 MB of binary bloat.
 - **Automatic Caching:** Download occurs only once during initial setup; subsequent server restarts reuse the cached files locally without re-downloading over the network.
 - **Resilient Fallback:** If internet access is unavailable, MemoryMind gracefully reuses the existing cached model without throwing errors.
 - **Configurable Revisions:** Pin to specific commits or release tags simply by setting `HF_MODEL_REVISION` in `.env`.
@@ -390,11 +391,11 @@ $env:PYTHONPATH="backend"
 pytest backend/ml/tests/ backend/app/tests/ -v
 ```
 
-### Verified Test Results: **167 Passed, 2 Skipped, 117 Subtests Passed**
+### Verified Test Results: **181 Passed, 2 Skipped, 121 Subtests Passed**
 - **Machine Learning Subsystem (`backend/ml/tests/`): 20 passed**
   - `test_hf_hub.py`: **9 passed** (Caching, offline fallback, mock download, rollback, validation)
   - `test_ml.py`: **11 passed** (Leak-free stratified splitting, multilabel encoding, deduplication)
-- **FastAPI Core & Security Suite (`backend/app/tests/`): 147 passed, 2 skipped, 117 subtests passed**
+- **FastAPI Core & Security Suite (`backend/app/tests/`): 161 passed, 2 skipped, 121 subtests passed**
   - `test_auth_routes.py`: **3 passed** (API authentication, header verification)
   - `test_citation_schema.py`: **11 passed** (Citation schema validation, report compatibility)
   - `test_e2e_regression.py`: **6 passed** (Remember text/webpage/PDF, ask, stream, job flow)
@@ -418,7 +419,7 @@ pytest backend/ml/tests/ backend/app/tests/ -v
 ## 9. Limitations
 
 - **Local Backend Dependency:** MemoryMind currently requires the local FastAPI Python backend running on your machine to perform embeddings, vector search, and model inference.
-- **First-Run Model Downloads:** Initial launch may require downloading model weights (~90 MB embedding model and ~268 MB classifier from Hugging Face Hub); download duration depends on network connection speed and hardware. Once cached locally, subsequent startups bypass downloading.
+- **First-Run Model Downloads:** Initial launch may require downloading model weights (~90 MB embedding model and ~91 MB classifier from Hugging Face Hub); download duration depends on network connection speed and hardware. Once cached locally, subsequent startups bypass downloading.
 - **Single-User Architecture:** Designed for personal developer/researcher productivity on local storage; not intended as a multi-tenant enterprise SaaS in its current state.
 
 ---

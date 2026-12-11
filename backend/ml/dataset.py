@@ -461,8 +461,13 @@ def label_distribution(
     examples: list[dict[str, Any]],
 ) -> dict[str, int]:
     """Count occurrences of each configured label in the example list."""
+    counts = Counter(
+        label
+        for item in examples
+        for label in item.get("labels", [])
+    )
     return {
-        label: sum(label in item.get("labels", []) for item in examples)
+        label: counts.get(label, 0)
         for label in config.LABELS
     }
 
