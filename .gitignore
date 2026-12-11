@@ -82,6 +82,8 @@ backend/ml/models/recall-topic-classifier/.cache/
 extension/dist/
 extension/*.crx
 extension/*.zip
+extension-ui/node_modules/
+extension-ui/dist/
 
 # IDE & Editor Metadata
 .vscode/

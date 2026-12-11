@@ -1,38 +1,14 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>MemoryMind PDF Summarizer</title>
-    <link rel="stylesheet" href="pdf.css" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>MemoryMind -- PDF Summarizer</title>
+    <script type="module" crossorigin src="../assets/pdf-BOQmg7hI.js"></script>
+    <link rel="modulepreload" crossorigin href="../assets/empty-QA8RKESw.js">
+    <link rel="stylesheet" crossorigin href="../assets/empty-Bi_NbQAu.css">
   </head>
-  <body>
-    <div class="container">
-      <h1>MemoryMind PDF Summarizer</h1>
-
-      <section class="panel">
-        <label class="label">Select multiple PDFs</label>
-        <input id="pdf-input" type="file" accept="application/pdf" multiple />
-        <div id="pdf-list" class="pdf-list"></div>
-      </section>
-
-      <section class="panel">
-        <label class="label" for="summary-question">Topic / question</label>
-        <textarea
-          id="summary-question"
-          rows="2"
-          placeholder="e.g., Summarize the arguments and evidence about X across these PDFs"
-        ></textarea>
-        <button id="extract-button" class="primary" type="button">Extract text</button>
-        <button id="summarize-button" class="secondary" type="button" disabled>Synthesize & generate PDF</button>
-      </section>
-
-      <section class="panel">
-        <p id="status" class="status" role="status"></p>
-        <div id="error" class="error" hidden></div>
-      </section>
-    </div>
-
-    <script type="module" src="pdf.js"></script>
+  <body class="min-h-screen bg-background text-foreground">
+    <div id="root"></div>
   </body>
 </html>

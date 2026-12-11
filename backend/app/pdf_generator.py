@@ -64,7 +64,7 @@ def generate_pdf_report(
         'CustomTitle',
         parent=styles['Heading1'],
         fontSize=22,
-        textColor=colors.HexColor('#1a237e'),  # Deep indigo
+        textColor=colors.HexColor('#2D358F'),  # Deep archival indigo
         spaceAfter=16,
         spaceBefore=6,
         alignment=TA_CENTER,
@@ -75,7 +75,7 @@ def generate_pdf_report(
         'Subtitle',
         parent=styles['Normal'],
         fontSize=10,
-        textColor=colors.HexColor('#455a64'),  # Blue-grey
+        textColor=colors.HexColor('#635E56'),  # Archival muted ink
         spaceAfter=8,
         alignment=TA_CENTER,
         fontName='Helvetica',
@@ -85,7 +85,7 @@ def generate_pdf_report(
         'CustomHeading1',
         parent=styles['Heading1'],
         fontSize=15,
-        textColor=colors.HexColor('#283593'),  # Indigo
+        textColor=colors.HexColor('#3740A8'),  # Archival indigo
         spaceAfter=10,
         spaceBefore=18,
         fontName='Helvetica-Bold',
@@ -96,7 +96,7 @@ def generate_pdf_report(
         'CustomHeading2',
         parent=styles['Heading2'],
         fontSize=13,
-        textColor=colors.HexColor('#3949ab'),  # Lighter indigo
+        textColor=colors.HexColor('#4F58C9'),  # Lighter archival indigo
         spaceAfter=8,
         spaceBefore=14,
         fontName='Helvetica-Bold',
@@ -110,7 +110,7 @@ def generate_pdf_report(
         leading=17,  # Line height for readability
         alignment=TA_JUSTIFY,
         spaceAfter=12,
-        textColor=colors.HexColor('#212121'),  # Dark readable text
+        textColor=colors.HexColor('#181715'),  # Archival primary ink
         fontName='Helvetica',
     )
     

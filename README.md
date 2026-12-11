@@ -14,10 +14,20 @@
 
 ## Application Showcase
 
+<div align="center">
+  <img src="docs/screenshots/memorymind-demo.gif" alt="MemoryMind UI Walkthrough Demo" width="320">
+  <p><em>Interactive walkthrough: grounded QA with clickable citations, dark mode, provider settings, and summarizer.</em></p>
+</div>
+
 | 1. Main Interface & QA | 2. AI Provider Settings | 3. Webpage Memory Saved |
 |:---:|:---:|:---:|
-| <img src="docs/screenshots/01-main-interface.png" alt="MemoryMind Main Interface and Question Answering Popup" width="280"> | <img src="docs/screenshots/02-ai-provider-settings.png" alt="MemoryMind AI Provider Configuration and Settings" width="280"> | <img src="docs/screenshots/03-webpage-saved.png" alt="MemoryMind Webpage Saved Confirmation with Topic Tags" width="280"> |
-| Ask questions grounded in saved memories with streaming answers and citations | Transactionally configure and test Grok, Gemini, OpenAI, Claude, or Ollama with masked keys | One-click webpage capture with automatic MiniLM topic classification and dynamic tags |
+| <img src="docs/screenshots/01-main-interface.png" alt="MemoryMind Main Interface and Question Answering Popup" width="260"> | <img src="docs/screenshots/02-ai-provider-settings.png" alt="MemoryMind AI Provider Configuration and Settings" width="260"> | <img src="docs/screenshots/03-webpage-saved.png" alt="MemoryMind Webpage Saved Confirmation with Topic Tags" width="260"> |
+| Ask questions grounded in saved memories with streaming answers and inline `[1]` citations | Transactionally configure and test Grok, Gemini, OpenAI, Claude, or Ollama with masked keys | One-click webpage capture with automatic MiniLM topic classification and dynamic tags |
+
+| 4. Dark Mode (Archival Graphite) | 5. Desktop Research Workbench |
+|:---:|:---:|
+| <img src="docs/screenshots/04-popup-dark-mode.png" alt="MemoryMind Popup in Dark Mode" width="260"> | <img src="docs/screenshots/05-research-workbench.png" alt="MemoryMind Multi-Source Research Workbench" width="460"> |
+| Full Light & Dark theme support across all popup views | Two-column desktop workbench for multi-source URL and PDF report synthesis |
 
 ---
 
@@ -267,18 +277,25 @@ MemoryMind/
 │   ├── .env.example                       # Environment configuration template
 │   └── .gitignore                         # Backend-specific ignore rules
 │
-├── extension/                             # Chrome Browser Extension (Manifest V3)
+├── extension/                             # Chrome Browser Extension (Manifest V3 unpacked bundle)
 │   ├── manifest.json                      # Extension manifest & permissions
-│   ├── api.js                             # Client HTTP, SSE streaming, and storage service
+│   ├── api.js                             # Legacy/shared HTTP & storage helper reference
 │   ├── config.js                          # Client-side endpoints & authentication
 │   ├── pdf-retrieval.js                   # Active tab PDF byte extraction
-│   ├── popup/                             # Main extension UI (Dashboard, Settings, Activation)
-│   │   ├── popup.html
-│   │   ├── popup.js
-│   │   └── popup.css
+│   ├── background/                        # MV3 background service worker (context menus)
+│   ├── assets/                            # Built Vite JS/CSS chunks & offline Fontsource fonts
+│   ├── popup/popup.html                   # Built popup entry (Dashboard, Settings, Activation, Summarize)
 │   ├── icons/                             # Extension brand icons (16, 32, 48, 128 px)
-│   ├── pdfsummarizer/                     # PDF upload & summarizer UI
-│   └── research/                          # Multi-source research synthesis interface
+│   ├── pdfsummarizer/pdf.html             # Built PDF upload & summarizer UI
+│   └── research/research.html             # Built multi-source research workbench UI
+│
+├── extension-ui/                          # Extension UI source (Vite + React + Tailwind v4 + Base UI)
+│   ├── src/components/                    # Reusable UI primitives & Archival Index components
+│   ├── src/views/                         # Popup, Research, PDF, and Design System Showcase views
+│   ├── src/lib/                           # Typed API client, SSE parser, Markdown citations, theme
+│   └── vite.config.ts                     # Multi-entry MV3 build targeting ../extension/
+│
+├── DESIGN.md                              # Archival Index design system specification (Light & Dark)
 │
 ├── docs/                                  # Technical documentation
 │   ├── architecture.md                    # Detailed architecture & sequence workflows
